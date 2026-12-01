@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         视频字幕一体助手
 // @namespace    local.missav.video-subtitle-assistant
-// @version      2026.11.24.4
+// @version      2026.12.01.1
 // @description  MissAV 视频最高分辨率下载、断点续传、115网盘番号查找、本地媒体字幕同步、磁力搜索与字幕搜索、预览、加载、倍速助手
 // @author       local merge
 // @license      MIT
@@ -73,7 +73,7 @@
 
 // ===== 视频发现助手 =====
 (function () {
-    const VIDEO_SCRIPT_VERSION = '2026.11.24.4'
+    const VIDEO_SCRIPT_VERSION = '2026.12.01.1'
     console.log('[MissAV 下载] 脚本版本 ' + VIDEO_SCRIPT_VERSION + ' 已加载')
     function fetchTextViaGM(url, signal) {
         return new Promise((resolve, reject) => {
@@ -3139,6 +3139,8 @@
         const pickCode = String(item && (item.pick_code || item.pickcode || item.pc) || '').trim()
         const sizeValue = item && (item.file_size ?? item.size ?? item.fsize ?? item.s ?? item.fileSize ?? item.size_bytes)
         const sizeBytes = parse115SizeBytes(sizeValue)
+        const sizeBytesExact = /^\d+$/.test(String(sizeValue ?? '').trim().replace(/,/g, ''))
+        const sha1 = String(item && (item.sha1 || item.sha || item.file_sha1) || '').trim().toLowerCase()
         const path = String(item && (item.parent_name || item.path || item.parent_path) || '').trim()
         const parentName = String(item && (item.parent_name || item.parentName) || '').trim()
         const isFolder = is115FolderItem(item)
@@ -3160,7 +3162,7 @@
             : ''
         const fileValue = item && (item.file_id ?? item.fid ?? item.id)
         const fileId = fileValue === undefined || fileValue === null ? '' : String(fileValue).trim()
-        return { name: name || '未命名文件', pickCode, sizeBytes, path, parentName, parentCid, folderCid, fileId, isFolder, isImage, isVideo }
+        return { name: name || '未命名文件', pickCode, sizeBytes, sizeBytesExact, sha1, path, parentName, parentCid, folderCid, fileId, isFolder, isImage, isVideo }
     }
 
     function parse115SizeBytes(value) {
@@ -3665,6 +3667,8 @@
                 fileId: item.remote.fileId,
                 parentCid: item.remote.parentCid,
                 sizeBytes: item.remote.sizeBytes,
+                sizeBytesExact: item.remote.sizeBytesExact,
+                sha1: item.remote.sha1,
                 pickCode: item.remote.pickCode,
                 isVideo: item.remote.isVideo,
                 isFolder: item.remote.isFolder
@@ -3823,11 +3827,20 @@
     }
 
     function find115LocalSyncScopedRemoteByRecord(items, record, records, code) {
-        const remote = find115LocalSyncRemoteByRecord(items, record)
-        if (!remote || !record || record.kind !== 'subtitle') return remote
-        const videoFolderCid = find115LocalSyncVideoFolder(items, records, code)
-        if (videoFolderCid && String(remote.parentCid || '') !== String(videoFolderCid)) return null
-        return remote
+        const videoFolderCid = record.kind === 'subtitle' ? find115LocalSyncVideoFolder(items, records, code) : ''
+        const candidates = videoFolderCid ? items.filter(item => item && String(item.parentCid || '') === videoFolderCid) : items
+        return find115LocalSyncRemoteByRecord(candidates, record)
+    }
+
+    async function shouldReplace115LocalSubtitle(record, remote, file = record.file) {
+        if (record.kind !== 'subtitle' || !record.preferSubtitle || !remote) return false
+        if (/^[a-f0-9]{40}$/.test(remote.sha1 || '') && file && globalThis.crypto?.subtle) {
+            const digest = await globalThis.crypto.subtle.digest('SHA-1', await file.arrayBuffer())
+            const localSha1 = Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('')
+            return localSha1 !== remote.sha1
+        }
+        const localSize = Number(file?.size ?? record.size)
+        return localSize > 0 && remote.sizeBytes > 0 && remote.sizeBytesExact && localSize !== remote.sizeBytes
     }
 
     function getLocalSyncFolderName(records, code, remoteItems) {
@@ -3864,32 +3877,48 @@
         return Array.from(counts.entries()).sort((a, b) => b[1] - a[1])[0][0]
     }
 
-    async function find115LocalSyncMatches(records, onProgress) {
+    async function find115LocalSyncMatches(records, onProgress, targetCid) {
         const byCode = new Map()
         ;(records || []).forEach(record => {
             if (!byCode.has(record.code)) byCode.set(record.code, [])
             byCode.get(record.code).push(record)
         })
         const matches = []
+        const folderReads = new Map()
+        const readFolder = cid => {
+            if (!folderReads.has(cid)) folderReads.set(cid, request115FolderChildren(cid))
+            return folderReads.get(cid)
+        }
         let completed = 0
         for (const [code, group] of byCode.entries()) {
             let remoteItems = []
             let remoteError = null
             try { remoteItems = await query115LocalSyncRemoteFiles(code) } catch (error) { remoteError = error }
-            group.forEach(record => {
-                const remote = find115LocalSyncScopedRemoteByRecord(remoteItems, record, group, code)
-                const replaceExisting = Boolean(record.preferSubtitle && remote)
+            const found = group.map(record => find115LocalSyncScopedRemoteByRecord(remoteItems, record, group, code))
+            let folderItems = []
+            let folderError = null
+            if (!remoteError && group.some((record, index) => !found[index] || record.preferSubtitle)) {
+                try {
+                    const folderCid = await resolve115LocalSyncFolder(code, group, remoteItems, targetCid, { lookupOnly: true, readFolder })
+                    if (folderCid) folderItems = await readFolder(folderCid)
+                } catch (error) { folderError = error }
+            }
+            for (const [index, record] of group.entries()) {
+                const remote = find115LocalSyncRemoteByRecord(folderItems, record) || found[index]
+                let checkError = remoteError || (!remote && folderError)
+                let replaceExisting = false
+                try { replaceExisting = await shouldReplace115LocalSubtitle(record, remote) } catch (error) { checkError = error }
                 matches.push({
                     record: record,
                     remote: remote,
-                    exists: Boolean(remote) && !replaceExisting,
+                    exists: Boolean(remote) && !replaceExisting && !checkError,
                     replaceExisting: replaceExisting,
-                    status: replaceExisting ? 'replace' : remote ? 'exists' : remoteError ? 'check-error' : 'pending',
-                    error: remoteError ? (remoteError.message || '115 查询失败') : ''
+                    status: checkError ? 'check-error' : replaceExisting ? 'replace' : remote ? 'exists' : 'pending',
+                    error: checkError ? (checkError.message || '115 查询失败') : ''
                 })
-            })
+            }
             completed += 1
-            if (typeof onProgress === 'function') onProgress(completed, byCode.size, code, remoteError)
+            if (typeof onProgress === 'function') onProgress(completed, byCode.size, code, remoteError || folderError)
         }
         return matches.sort((a, b) => a.record.code.localeCompare(b.record.code) || a.record.name.localeCompare(b.record.name))
     }
@@ -3908,8 +3937,8 @@
         return items.find(item => item.isFolder && get115FileNameKey(item.name) === get115FileNameKey(folderName)) || null
     }
 
-    async function find115TopLevelCloudDownloadFolder(cid) {
-        const rootItems = await request115FolderChildren('0')
+    async function find115TopLevelCloudDownloadFolder(cid, readFolder = request115FolderChildren) {
+        const rootItems = await readFolder('0')
         return rootItems.find(item => item && item.isFolder && (!cid || String(item.folderCid) === String(cid)) &&
             get115FileNameKey(item.name) === get115FileNameKey('云下载')) || null
     }
@@ -3957,17 +3986,17 @@
         throw new Error('无法找到或创建 115 文件夹：' + folderName)
     }
 
-    async function resolve115LocalSyncFolder(code, records, remoteItems, targetCid) {
+    async function resolve115LocalSyncFolder(code, records, remoteItems, targetCid, { lookupOnly = false, readFolder = request115FolderChildren } = {}) {
         const existingVideoCid = find115LocalSyncVideoFolder(remoteItems, records, code)
         const parentCid = existingVideoCid || String(targetCid || '').trim()
         if (parentCid && (!/^\d+$/.test(parentCid) || parentCid === '0')) {
             throw new Error('目标CID不能是115根目录；请选择“云下载”或其他已有目录')
         }
 
-        const targetFolder = await find115TopLevelCloudDownloadFolder(parentCid)
+        const targetFolder = await find115TopLevelCloudDownloadFolder(parentCid, readFolder)
         if (existingVideoCid && !targetFolder) return existingVideoCid
         if (targetFolder) {
-            const cloudItems = await request115FolderChildren(targetFolder.folderCid)
+            const cloudItems = await readFolder(String(targetFolder.folderCid))
             const folderName = getLocalSyncFolderName(records, code, remoteItems)
             const sameNumberFolders = cloudItems.filter(item => item && item.isFolder &&
                 extractLocalSyncCodeFromName(item.name) === String(code || '')
@@ -3976,11 +4005,12 @@
             if (existing && existing.folderCid) return String(existing.folderCid)
             if (sameNumberFolders.length === 1 && sameNumberFolders[0].folderCid) return String(sameNumberFolders[0].folderCid)
             if (sameNumberFolders.length > 1) throw new Error('“云下载”下有多个同番号文件夹，请先在目标CID中选择正确的已有文件夹')
+            if (lookupOnly) return ''
             return ensure115LocalSyncFolder(targetFolder.folderCid, folderName)
         }
 
-        if (!parentCid) throw new Error('没有找到115根目录下的“云下载”文件夹，请选择其他已有目录CID')
-        await request115FolderChildren(parentCid)
+        if (!parentCid && !lookupOnly) throw new Error('没有找到115根目录下的“云下载”文件夹，请选择其他已有目录CID')
+        if (!lookupOnly) await readFolder(parentCid)
         return parentCid
     }
 
@@ -4157,7 +4187,7 @@
         const signal = options && options.signal
         if (signal && signal.aborted) throw new DOMException('同步已停止', 'AbortError')
         const record = result.record
-        const file = record.fileHandle && record.fileHandle.getFile ? await record.fileHandle.getFile() : record.file
+        const file = options?.file || (record.fileHandle?.getFile ? await record.fileHandle.getFile() : record.file)
         if (!file || !file.size) throw new Error('无法读取本地文件：' + record.name)
         const shouldReplace = Boolean(replaceRemote && record.kind === 'subtitle')
         const tempName = shouldReplace ? getLocalSyncUploadName(result) : record.name
@@ -5085,7 +5115,16 @@
         }
         const syncItems = async items => {
             if (state.syncing || !state.directories.length) return
-            const requestedItems = (Array.isArray(items) ? items : []).filter(item => item && !isItemExcluded(item) && !item.exists && item.status !== 'synced')
+            const requestedByName = new Map()
+            for (const item of Array.isArray(items) ? items : []) {
+                if (!item || isItemExcluded(item) || item.exists || item.status === 'synced') continue
+                const name = get115FileNameKey(item.record.name)
+                const previous = requestedByName.get(name)
+                if (!previous || (item.record.sourceIndex || 0) < (previous.record.sourceIndex || 0)) {
+                    requestedByName.set(name, item)
+                }
+            }
+            const requestedItems = Array.from(requestedByName.values())
             if (!requestedItems.length) {
                 state.setStatusCurrent('没有需要同步的文件', 'ok')
                 updateButtons()
@@ -5156,8 +5195,8 @@
                             .filter(match => match.record.code === item.record.code)
                             .map(match => match.record)
                         const freshRemote = find115LocalSyncScopedRemoteByRecord(freshItems, item.record, groupRecords, item.record.code)
-                        const shouldReplace = Boolean(item.replaceExisting && item.record.kind === 'subtitle')
-                        if (freshRemote && !shouldReplace) {
+                        const wantsReplacement = item.replaceExisting && item.record.kind === 'subtitle' && item.record.preferSubtitle
+                        if (freshRemote && !wantsReplacement) {
                             applyLocalSyncRemoteToSameName(state, item, freshRemote, 'exists')
                             await enqueueLocalSyncSnapshot(state, 'running')
                             state.renderCurrent()
@@ -5171,15 +5210,26 @@
                         const folderCid = await folderPromise
                         if (controller.signal.aborted) throw new DOMException('同步已停止', 'AbortError')
                         item.folderCid = folderCid
-                        if (item.replaceExisting && item.record.kind === 'subtitle') item.uploadName = getLocalSyncUploadName(item)
+                        const remoteInFolder = await find115FileInFolder(folderCid, item.record.name)
+                        const file = wantsReplacement && remoteInFolder
+                            ? (item.record.fileHandle?.getFile ? await item.record.fileHandle.getFile() : item.record.file)
+                            : null
+                        if (controller.signal.aborted) throw new DOMException('同步已停止', 'AbortError')
+                        const replaceRemote = wantsReplacement && await shouldReplace115LocalSubtitle(item.record, remoteInFolder, file)
+                            ? remoteInFolder : null
+                        if (controller.signal.aborted) throw new DOMException('同步已停止', 'AbortError')
+                        if (remoteInFolder && !replaceRemote) {
+                            applyLocalSyncRemoteToSameName(state, item, remoteInFolder, 'exists')
+                            return
+                        }
+                        if (replaceRemote) item.uploadName = getLocalSyncUploadName(item)
                         await enqueueLocalSyncSnapshot(state, 'running')
-                        const replaceRemote = shouldReplace ? await find115FileInFolder(folderCid, item.record.name) : null
                         if (controller.signal.aborted) throw new DOMException('同步已停止', 'AbortError')
                         item.remote = await uploadLocalSyncFile(item, folderCid, event => {
                             if (event && event.total) state.setStatusCurrent('正在上传 ' + item.record.name + '：' + Math.round(event.loaded / event.total * 100) + '%', 'warn')
                         }, replaceRemote, (attempt, error) => {
                             state.setStatusCurrent('持续检测 ' + item.record.name + ' 是否已完成（第 ' + attempt + ' 次）' + (error ? '，网络暂时异常，继续重试' : ''), 'warn')
-                        }, { signal: controller.signal })
+                        }, { signal: controller.signal, file: file })
                         applyLocalSyncRemoteToSameName(state, item, item.remote, 'synced')
                     } catch (error) {
                         const stopped = item.syncStopRequested || controller.signal.aborted || error && error.name === 'AbortError'
@@ -5238,7 +5288,7 @@
                 state.setStatusCurrent('已找到 ' + state.records.length + ' 个带番号的视频/字幕，正在反查115…', 'warn')
                 state.matches = await find115LocalSyncMatches(state.records, (done, total, code, error) => {
                     state.setStatusCurrent('正在反查115：' + done + '/' + total + '（' + code + '）' + (error ? '\n' + (error.message || '查询失败') : ''), error ? 'error' : 'warn')
-                })
+                }, targetInput.value)
                 saveLocalSyncScan(createLocalSyncScan(state.records, state.matches)).catch(() => {})
                 const existing = state.matches.filter(item => !isItemExcluded(item) && item.exists).length
                 const replace = state.matches.filter(item => !isItemExcluded(item) && item.status === 'replace').length
@@ -5301,7 +5351,7 @@
                         state.records = hydratedScan.map(item => item.record)
                         state.matches = await find115LocalSyncMatches(state.records, (done, total, code, error) => {
                             state.setStatusCurrent('正在刷新115状态：' + done + '/' + total + '（' + code + '）' + (error ? '\n' + (error.message || '查询失败') : ''), error ? 'error' : 'warn')
-                        })
+                        }, targetInput.value)
                         saveLocalSyncScan(createLocalSyncScan(state.records, state.matches)).catch(() => {})
                         state.renderCurrent()
                         state.setStatusCurrent('已恢复扫描列表并刷新115状态；没有正在执行的上传任务', 'ok')

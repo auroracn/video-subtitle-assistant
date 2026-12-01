@@ -1,4 +1,5 @@
 const assert = require('node:assert/strict')
+const { createHash, webcrypto } = require('node:crypto')
 const fs = require('node:fs')
 const path = require('node:path')
 const test = require('node:test')
@@ -33,6 +34,7 @@ function getConstant(name) {
 
 const declarations = [
     getConstant('LOCAL_SYNC_TASK_VERSION'),
+    getConstant('LOCAL_SYNC_CONCURRENCY'),
     getConstant('LOCAL_SYNC_CODE_RE'),
     getConstant('LOCAL_SYNC_NUMBER_PAIR_RE'),
     getConstant('LOCAL_SYNC_NUMBER_RE'),
@@ -40,11 +42,18 @@ const declarations = [
     getDeclaration('extractLocalSyncCodeFromName'),
     getDeclaration('get115SearchKeywords'),
     getDeclaration('get115FileNameKey'),
+    getDeclaration('is115FolderItem'),
+    getDeclaration('normalize115File'),
+    getDeclaration('parse115SizeBytes'),
+    getDeclaration('shouldReplace115LocalSubtitle'),
+    getDeclaration('find115LocalSyncRemoteByName'),
+    getDeclaration('find115FileInFolder'),
     getDeclaration('find115LocalSyncRemoteByRecord'),
     getDeclaration('find115LocalSyncScopedRemoteByRecord'),
     getDeclaration('find115LocalSyncMatches'),
     getDeclaration('applyLocalSyncRemoteToSameName'),
     getDeclaration('getLocalSyncFolderName'),
+    getDeclaration('getLocalSyncUploadName'),
     getDeclaration('find115LocalSyncVideoFolder'),
     getDeclaration('find115FolderByName'),
     getDeclaration('find115TopLevelCloudDownloadFolder'),
@@ -62,7 +71,8 @@ const taskDeclarations = [
     getDeclarationOrUnimplemented('createLocalSyncScan'),
     getDeclarationOrUnimplemented('restoreLocalSyncScan'),
     getDeclarationOrUnimplemented('ensureLocalSyncTask'),
-    getDeclarationOrUnimplemented('snapshotLocalSyncTask')
+    getDeclarationOrUnimplemented('snapshotLocalSyncTask'),
+    getDeclaration('enqueueLocalSyncSnapshot')
 ].join('\n')
 
 const syncStart = source.indexOf('        const syncItems = async items => {')
@@ -70,7 +80,7 @@ const syncEnd = source.indexOf('        state.scanAndRender = async () => {', sy
 assert.ok(syncStart >= 0 && syncEnd > syncStart, 'Missing local sync action')
 const syncAction = source.slice(syncStart, syncEnd)
 
-const context = vm.createContext({ URLSearchParams, setTimeout, clearTimeout })
+const context = vm.createContext({ URLSearchParams, setTimeout, clearTimeout, AbortController, DOMException, crypto: webcrypto })
 vm.runInContext(`
     const folderChildren = new Map()
     const folderCreateCalls = []
@@ -83,9 +93,6 @@ vm.runInContext(`
     }
     async function request115FolderChildren(cid) {
         return folderChildren.get(String(cid)) || []
-    }
-    async function find115FileInFolder() {
-        return null
     }
     async function request115JsonWithPageFallback(method, url, body) {
         const params = new URLSearchParams(body)
@@ -109,20 +116,20 @@ vm.runInContext(`
     async function runSyncItems(matches, targetCid) {
         const uploads = []
         const state = {
-            directories: [{}], matches, folderPromises: new Map(), syncing: false,
+            directories: [{}], matches, folderPromises: new Map(), syncingItems: new Map(), syncing: false,
             renderCurrent() {}, setStatusCurrent(message, level) {
                 state.message = message
                 state.level = level
             }
         }
         const targetInput = { value: targetCid }
+        const forceLeaseButton = { style: {} }
         const updateButtons = () => {}
         const isItemExcluded = item => Boolean(item.excluded)
         const saveLocalSyncTargetCid = () => true
         const notifyLocalSyncChanged = () => {}
-        const find115FileInFolder = async () => null
-        const uploadLocalSyncFile = async (item, cid) => {
-            uploads.push({ name: item.record.name, cid })
+        const uploadLocalSyncFile = async (item, cid, onProgress, replaceRemote) => {
+            uploads.push({ name: item.record.name, cid, replaced: Boolean(replaceRemote) })
             return { name: item.record.name, parentCid: cid, isVideo: item.record.kind === 'video' }
         }
 ` + syncAction + `
@@ -138,6 +145,7 @@ vm.runInContext(`
         find115LocalSyncRemoteByRecord,
         find115LocalSyncScopedRemoteByRecord,
         find115LocalSyncMatches,
+        normalize115File,
         runSyncItems,
         setRemoteSearchItems,
         getLocalSyncFolderName,
@@ -263,6 +271,129 @@ test('does not treat a same-name subtitle in another remote folder as existing',
         api.find115LocalSyncScopedRemoteByRecord(remoteItems, localVideos[2], localVideos, '030413-279'),
         null
     )
+})
+
+test('finds the same-name subtitle in the video folder even if an unrelated copy appears first', () => {
+    const remoteItems = [
+        { name: localVideos[0].name, isVideo: true, parentCid: '70' },
+        { name: localVideos[2].name, parentCid: '99' },
+        { name: localVideos[2].name.toUpperCase(), parentCid: '70' }
+    ]
+    assert.equal(api.find115LocalSyncScopedRemoteByRecord(remoteItems, localVideos[2], localVideos, '030413-279')?.parentCid, '70')
+})
+
+test('a rescan skips an unchanged priority subtitle but offers replacement for changed content of the same size', async () => {
+    const contents = 'subtitle A'
+    const remote = api.normalize115File({
+        fid: '115', cid: '70', n: 'sync-101.srt', s: String(contents.length),
+        sha: createHash('sha1').update(contents).digest('hex').toUpperCase()
+    })
+    api.setRemoteSearchItems([remote])
+    const record = {
+        name: 'SYNC-101.srt', code: 'SYNC-101', kind: 'subtitle', size: contents.length, preferSubtitle: true
+    }
+    const unchanged = { ...record, file: new Blob([contents]) }
+    const lowerPriority = { ...unchanged, sourceIndex: 1, preferSubtitle: false }
+    const results = await api.find115LocalSyncMatches([unchanged, lowerPriority])
+    assert.deepEqual(Array.from(results, item => item.status), ['exists', 'exists'])
+    const [changed] = await api.find115LocalSyncMatches([{ ...record, file: new Blob(['subtitle B']) }])
+    assert.equal(changed.status, 'replace')
+})
+
+test('replaces a changed priority subtitle once and trusts the confirmed folder over stale search results', async () => {
+    const oldContents = 'subtitle A'
+    const newContents = 'subtitle B'
+    const subtitle = contents => api.normalize115File({
+        fid: contents === oldContents ? '31' : '32', cid: '70', n: 'sync-101.srt', s: contents.length,
+        sha: createHash('sha1').update(contents).digest('hex')
+    })
+    const video = { name: 'sync-101.mp4', parentCid: '70', isVideo: true }
+    const oldSubtitle = subtitle(oldContents)
+    api.setRemoteSearchItems([video, oldSubtitle])
+    api.folderChildren.set('70', [video, oldSubtitle])
+    const record = {
+        name: 'SYNC-101.srt', code: 'SYNC-101', kind: 'subtitle', size: newContents.length,
+        preferSubtitle: true, file: new Blob([newContents])
+    }
+    const result = await api.runSyncItems(await api.find115LocalSyncMatches([record]), '')
+    assert.equal(result.level, 'ok', result.message)
+    assert.equal(result.uploads.length, 1)
+    assert.equal(result.uploads[0].replaced, true)
+    // Model the verified directory after the mock upload, while search still has the old index.
+    api.folderChildren.set('70', [video, subtitle(newContents)])
+    const [rescanned] = await api.find115LocalSyncMatches([record])
+    assert.equal(rescanned.status, 'exists')
+    assert.equal(rescanned.remote.fileId, '32')
+    api.folderChildren.set('70', [])
+})
+
+test('skips a same-name MP4 in the destination even if its stale task requests replacement', async () => {
+    const name = 'SYNC-101.mp4'
+    const record = { name, code: 'SYNC-101', kind: 'video', size: 900, preferSubtitle: true }
+    const remoteVideo = { name: name.toLowerCase(), parentCid: '70', sizeBytes: 800, isVideo: true }
+    api.setRemoteSearchItems([
+        { name: 'SYNC-101 alternate.mp4', parentCid: '70', isVideo: true },
+        { name: 'SYNC-101.srt', parentCid: '70' }
+    ])
+    api.folderChildren.set('70', [remoteVideo])
+    const [match] = await api.find115LocalSyncMatches([record])
+    assert.equal(match.status, 'exists')
+    assert.equal(match.remote.sizeBytes, 800)
+    const result = await api.runSyncItems([{ record, status: 'replace', replaceExisting: true }], '')
+    assert.equal(result.level, 'ok', result.message)
+    assert.equal(result.uploads.length, 0)
+    assert.equal(result.matches[0].status, 'exists')
+    api.folderChildren.set('70', [])
+})
+
+test('without a checksum rounded sizes never trigger replacement, but different exact byte sizes do', async () => {
+    const record = { name: 'SYNC-101.srt', code: 'SYNC-101', kind: 'subtitle', size: 22764, preferSubtitle: true }
+    for (const [remoteSize, status] of [['22.23KB', 'exists'], ['22764', 'exists'], ['22899', 'replace']]) {
+        api.setRemoteSearchItems([api.normalize115File({ fid: '11', cid: '70', n: 'sync-101.srt', s: remoteSize })])
+        const [match] = await api.find115LocalSyncMatches([record])
+        assert.equal(match.status, status)
+    }
+})
+
+test('checks the existing numbered destination when global search misses a subtitle', async () => {
+    api.folderChildren.set('0', [{ folderCid: '10', name: '云下载', isFolder: true }])
+    api.folderChildren.set('10', [{ folderCid: '71', name: 'SYNC-102', isFolder: true }])
+    api.folderChildren.set('71', [{ name: 'sync-102.srt', parentCid: '71', sizeBytes: 32799 }])
+    api.setRemoteSearchItems([{ name: 'SYNC-102.wmv', parentCid: '10', isVideo: true }])
+    const before = api.folderCreateCalls.length
+    const record = { name: 'SYNC-102.srt', code: 'SYNC-102', kind: 'subtitle', size: 32799, preferSubtitle: true }
+    const [match] = await api.find115LocalSyncMatches([record])
+    assert.equal(match.status, 'exists')
+    assert.equal(match.remote.parentCid, '71')
+    assert.equal(api.folderCreateCalls.length, before)
+})
+
+test('rechecks destination contents before uploading a stale pending task or replacing an unchanged subtitle', async () => {
+    const record = { name: 'SYNC-101.srt', code: 'SYNC-101', kind: 'subtitle', size: 22764, preferSubtitle: true }
+    const remote = { name: 'sync-101.srt', parentCid: '70', sizeBytes: 22764 }
+    api.folderChildren.set('70', [remote])
+    api.setRemoteSearchItems([{ name: 'sync-101.wmv', parentCid: '70', isVideo: true }])
+    for (const status of ['pending', 'replace']) {
+        const result = await api.runSyncItems([{ record, status, replaceExisting: status === 'replace' }], '')
+        assert.equal(result.level, 'ok', result.message)
+        assert.equal(result.uploads.length, 0)
+        assert.equal(result.matches[0].status, 'exists')
+    }
+    api.folderChildren.set('70', [])
+})
+
+test('uploads the priority copy only when a batch includes two local copies of the same missing subtitle', async () => {
+    const record = { name: 'SYNC-101.srt', code: 'SYNC-101', kind: 'subtitle', size: 22764 }
+    api.folderChildren.set('70', [])
+    api.setRemoteSearchItems([{ name: 'sync-101.wmv', parentCid: '70', isVideo: true }])
+    const matches = [
+        { record: { ...record, sourceIndex: 1, sourceName: 'Lower' }, status: 'pending' },
+        { record: { ...record, sourceIndex: 0, sourceName: 'Higher' }, status: 'pending' }
+    ]
+    const result = await api.runSyncItems(matches, '')
+    assert.equal(result.level, 'ok', result.message)
+    assert.equal(result.uploads.length, 1)
+    assert.deepEqual(Array.from(result.matches, item => item.status), ['exists', 'synced'])
 })
 
 test('marks both remote WMVs as existing while keeping both missing SRT rows pending', async () => {
