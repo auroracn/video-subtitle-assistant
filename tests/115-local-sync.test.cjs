@@ -792,3 +792,98 @@ test('directory reads page through all entries so empty videos beyond the first 
     assert.equal(rows.length, 1151)
     assert.equal(rows[1150].sizeBytes, 0)
 })
+
+test('healthy 115 sidebar checks leave the page DOM and layout untouched', () => {
+    const card = { id: 'missav-115-local-sync-card' }
+    const toggle = { id: 'missav-115-local-sync-toggle', dataset: { missavToggleGuard: '1' } }
+    const ctx = vm.createContext({
+        is115UserPage: () => true,
+        document: { documentElement: {}, querySelectorAll(selector) {
+            if (selector === '#missav-115-local-sync-card') return [card]
+            if (selector === '#missav-115-local-sync-toggle') return [toggle]
+            throw new Error('Unexpected whole-page work: ' + selector)
+        } },
+        window: { getComputedStyle() { throw new Error('Unexpected layout read') } },
+        create115LocalSyncElement() { throw new Error('Unexpected panel recreation') }
+    })
+    vm.runInContext(getDeclaration('cleanup115LocalSyncUi') + getDeclaration('ensure115LocalSyncCard') + '\nfor (let i = 0; i < 100; i++) ensure115LocalSyncCard();', ctx)
+})
+
+test('115 cleanup targets known script IDs and preserves other page controls', () => {
+    const card = {}, toggle = {}
+    let removed = 0
+    const obsolete = { remove() { removed += 1 } }
+    const ctx = vm.createContext({ document: { querySelectorAll(selector) {
+        assert.equal(selector, '#av-restore-btn, #av-main-panel, #missav-115-cloud-card, #missav-115-local-sync-card, #missav-115-local-sync-toggle')
+        return [card, toggle, obsolete]
+    } }, card, toggle })
+    vm.runInContext(getDeclaration('cleanup115LocalSyncUi') + '\ncleanup115LocalSyncUi(card, toggle);', ctx)
+    assert.equal(removed, 1)
+})
+
+test('native page updates do not schedule sidebar reconstruction while script controls are present', () => {
+    let callback
+    let schedules = 0
+    let present = true
+    const ctx = vm.createContext({
+        is115UserPage: () => true,
+        document: { documentElement: {}, getElementById() { return present ? {} : null } },
+        window: { addEventListener() {} },
+        ensure115LocalSyncCard() {},
+        schedule115LocalSyncEnsure() { schedules += 1 },
+        setInterval() { return 1 },
+        MutationObserver: class { constructor(fn) { callback = fn } observe() {} }
+    })
+    vm.runInContext('let localSyncEnsureObserver = null; let localSyncEnsureInterval = null;\n' + getDeclaration('install115LocalSyncLifecycle') + '\ninstall115LocalSyncLifecycle();', ctx)
+    callback([{ addedNodes: [{ id: '115-native-file-row' }, { id: '' }] }])
+    assert.equal(schedules, 0)
+    callback([{ addedNodes: [{ id: 'missav-115-local-sync-toggle' }] }])
+    assert.equal(schedules, 1)
+    present = false
+    callback([{ addedNodes: [] }])
+    assert.equal(schedules, 2)
+})
+
+test('refresh restores native tasks and saved scan metadata without cloud queries, file reads or upload dialogs', async () => {
+    const start = source.indexOf('        const refreshSyncTask = async autoResume => {')
+    const end = source.indexOf('        state.refreshSyncTask = refreshSyncTask', start)
+    assert.ok(start >= 0 && end > start)
+    for (const hasTask of [true, false]) {
+        const item = { record: { name: 'DSE-565.mp4', kind: 'video', size: 1024 }, status: 'syncing' }
+        const task = hasTask ? { items: [item], status: 'running', targetCid: '70' } : null
+        let expensive = 0
+        const state = { directories: [{}], uploadMode: 'native', matches: [], renderCurrent() {}, setStatusCurrent(text) { state.message = text } }
+        const expensiveCall = () => { expensive += 1; throw new Error('Startup must defer expensive work') }
+        const ctx = vm.createContext({
+            state, targetInput: { value: '' },
+            updateButtons() {}, renderDirectories() {},
+            loadLocalSyncDirectoryHandles: async () => [],
+            loadLocalSyncTask: async () => task,
+            loadLocalSyncScan: async () => ({ matches: [item] }),
+            restoreLocalSyncTask: api.restoreLocalSyncTask,
+            restoreLocalSyncScan: api.restoreLocalSyncScan,
+            hydrateLocalSyncTask: expensiveCall, find115LocalSyncMatches: expensiveCall,
+            syncItems: expensiveCall
+        })
+        await vm.runInContext(source.slice(start, end) + '\nrefreshSyncTask(true);', ctx)
+        assert.equal(expensive, 0)
+        assert.equal(state.matches.length, 1)
+        assert.match(state.message, /已恢复上次列表/)
+        assert.equal(state.taskLoading, false)
+    }
+})
+
+test('a closed local-sync panel defers rendering a large restored file list', () => {
+    const create = source.indexOf('    function create115LocalSyncElement(')
+    const start = source.indexOf('        const render = () => {', create)
+    const end = source.indexOf('        state.renderCurrent = render', start)
+    let updates = 0
+    const ctx = vm.createContext({
+        card: { classList: { contains: () => true } },
+        state: { matches: Array.from({ length: 10000 }, () => ({})) },
+        updateButtons() { updates += 1 },
+        list: { replaceChildren() { throw new Error('Unexpected hidden-list rebuild') } }
+    })
+    vm.runInContext(source.slice(start, end) + '\nrender();', ctx)
+    assert.equal(updates, 1)
+})

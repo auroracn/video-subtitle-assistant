@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         视频字幕一体助手
 // @namespace    local.missav.video-subtitle-assistant
-// @version      2026.12.05.3
+// @version      2026.12.05.4
 // @description  MissAV 视频最高分辨率下载、断点续传、115网盘番号查找、本地媒体字幕同步、磁力搜索与字幕搜索、预览、加载、倍速助手
 // @author       local merge
 // @license      MIT
@@ -4742,6 +4742,7 @@
         toggle.id = 'missav-115-local-sync-toggle'
         toggle.type = 'button'
         toggle.textContent = '115同步'
+        toggle.dataset.missavToggleGuard = '1'
         toggle.title = '打开115本地同步面板'
         toggle.setAttribute('aria-expanded', 'false')
         const savedToggleTop = readLocalSyncSetting(LOCAL_SYNC_TOGGLE_TOP_KEY, '')
@@ -4860,6 +4861,7 @@
             card.classList.toggle('hidden', !shouldOpen)
             toggle.setAttribute('aria-expanded', String(shouldOpen))
             toggle.title = shouldOpen ? '收起115本地同步面板' : '打开115本地同步面板'
+            if (shouldOpen) state.renderCurrent?.()
         }
         close.addEventListener('click', event => {
             event.preventDefault()
@@ -5203,6 +5205,7 @@
             })
         }
         const render = () => {
+            if (card.classList.contains('hidden')) { updateButtons(); return }
             list.replaceChildren()
             const groups = new Map()
             state.matches.forEach(item => {
@@ -5634,6 +5637,15 @@
                     }))
                 }
                 renderDirectories()
+                if (autoResume && (state.uploadMode === 'native' || !task?.items?.length)) {
+                    state.syncTask = task?.items?.length ? task : null
+                    state.matches = state.syncTask ? restoreLocalSyncTask(task) : restoreLocalSyncScan(scan).matches
+                    state.records = state.matches.map(item => item.record)
+                    if (!targetInput.value && task?.targetCid) targetInput.value = String(task.targetCid)
+                    state.renderCurrent()
+                    state.setStatusCurrent('已恢复上次列表；点击“刷新同步状态”核对网盘，点击同步后打开原生上传', 'warn')
+                    return
+                }
                 if (!task || !Array.isArray(task.items) || !task.items.length) {
                     state.syncTask = null
                     if (scan && Array.isArray(scan.matches) && scan.matches.length) {
@@ -5717,33 +5729,8 @@
     }
 
     function cleanup115LocalSyncUi(keepCard, keepToggle) {
-        document.querySelectorAll('#av-restore-btn, #av-main-panel, #missav-115-cloud-card').forEach(item => item.remove())
-        document.querySelectorAll('[id*="115"][id*="toggle"], [id*="115"][id*="sidebar"], [id*="115"][id*="sync"]').forEach(item => {
-            if (item === keepToggle || item === keepCard || item.id === 'missav-115-local-sync-styles') return
-            item.remove()
-        })
-        document.querySelectorAll('button, [role="button"]').forEach(item => {
-            if (item === keepToggle || item.closest('#missav-115-local-sync-card')) return
-            if (String(item.textContent || '').trim() === '115同步') item.remove()
-        })
-        document.querySelectorAll('*').forEach(item => {
-            if (item === keepCard || item === keepToggle || item.closest('#missav-115-local-sync-card')) return
-            const text = String(item.textContent || '').replace(/\s+/g, ' ').trim()
-            if (!text) return
-            let rect = null
-            let style = null
-            try {
-                style = window.getComputedStyle(item)
-                rect = item.getBoundingClientRect()
-            } catch (error) { return }
-            if (style.position !== 'fixed') return
-            const isLegacyToggle = text === '115同步' && rect.width <= 100 && rect.height <= 180
-            const hasLegacySyncControls = text.includes('目标CID')
-                && text.includes('同步选中')
-                && text.includes('同步全部待同步')
-            const hasLegacySyncTitle = /115\s*[·•]\s*本地视频\s*[\/／]?\s*字幕同步/i.test(text)
-            const isLegacyCard = (hasLegacySyncTitle || hasLegacySyncControls) && rect.width >= 240 && rect.height >= 150
-            if (isLegacyToggle || isLegacyCard) item.remove()
+        document.querySelectorAll('#av-restore-btn, #av-main-panel, #missav-115-cloud-card, #missav-115-local-sync-card, #missav-115-local-sync-toggle').forEach(item => {
+            if (item !== keepCard && item !== keepToggle) item.remove()
         })
     }
 
@@ -5755,14 +5742,13 @@
         toggles.slice(1).forEach(item => item.remove())
         const keepToggle = toggles[0] || null
         const keepCard = cards[0] || null
-        cleanup115LocalSyncUi(keepCard, keepToggle)
         if (cards[0] && toggles[0]) {
             // 兼容已经在页面中运行的旧版本：旧版本会在展开后把按钮隐藏，且按钮本身没有收起逻辑。
             const toggle = toggles[0]
             const card = cards[0]
-            toggle.classList.remove('hidden')
-            toggle.setAttribute('aria-expanded', String(!card.classList.contains('hidden')))
             if (toggle.dataset.missavToggleGuard !== '1') {
+                toggle.classList.remove('hidden')
+                toggle.setAttribute('aria-expanded', String(!card.classList.contains('hidden')))
                 toggle.addEventListener('click', event => {
                     event.preventDefault()
                     event.stopImmediatePropagation()
@@ -5770,11 +5756,13 @@
                     const open = card.classList.contains('hidden')
                     card.classList.toggle('hidden', !open)
                     toggle.setAttribute('aria-expanded', String(open))
+                    if (open) localSyncState?.renderCurrent?.()
                 }, true)
                 toggle.dataset.missavToggleGuard = '1'
             }
             return
         }
+        cleanup115LocalSyncUi(keepCard, keepToggle)
         cards.forEach(item => item.remove())
         toggles.forEach(item => item.remove())
         create115LocalSyncElement(localSyncState)
@@ -5785,14 +5773,20 @@
         localSyncEnsureTimer = setTimeout(() => {
             localSyncEnsureTimer = null
             ensure115LocalSyncCard()
-        }, 0)
+        }, 100)
     }
 
     function install115LocalSyncLifecycle() {
         if (!is115UserPage() || !document.documentElement) return
         ensure115LocalSyncCard()
         if (localSyncEnsureObserver) return
-        localSyncEnsureObserver = new MutationObserver(schedule115LocalSyncEnsure)
+        localSyncEnsureObserver = new MutationObserver(records => {
+            const card = document.getElementById('missav-115-local-sync-card')
+            const toggle = document.getElementById('missav-115-local-sync-toggle')
+            if (!card || !toggle || records.some(record => Array.from(record.addedNodes).some(node =>
+                node.id === 'missav-115-local-sync-card' || node.id === 'missav-115-local-sync-toggle'
+            ))) schedule115LocalSyncEnsure()
+        })
         localSyncEnsureObserver.observe(document.documentElement, { childList: true, subtree: true })
         window.addEventListener('popstate', schedule115LocalSyncEnsure)
         if (!localSyncEnsureInterval) {
