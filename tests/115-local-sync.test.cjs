@@ -44,6 +44,7 @@ const declarations = [
     getDeclaration('get115FileNameKey'),
     getDeclaration('is115FolderItem'),
     getDeclaration('normalize115File'),
+    getDeclaration('is115ZeroByteVideo'),
     getDeclaration('parse115SizeBytes'),
     getDeclaration('shouldReplace115LocalSubtitle'),
     getDeclaration('find115LocalSyncRemoteByName'),
@@ -519,4 +520,168 @@ test('blocks an explicitly selected root CID before creating a folder or uploadi
     assert.match(result.message, /根目录/)
     assert.equal(result.uploads.length, 0)
     assert.equal(api.folderCreateCalls.length, before)
+})
+
+test('zero-byte videos remain selectable after scan and task restore, while unknown sizes stay distinct', async () => {
+    api.folderChildren.clear()
+    const record = { kind: 'video', code: 'DSE-565', name: 'DSE-565.mp4', size: 1024 }
+    for (const size of [0, '0', '0KB']) {
+        const remote = api.normalize115File({ n: record.name, fid: '90', cid: '70', s: size })
+        api.setRemoteSearchItems([remote])
+        api.folderChildren.set('70', [remote])
+        const [match] = await api.find115LocalSyncMatches([record], null, '70')
+        assert.equal(match.exists, false)
+        assert.equal(match.status, 'replace')
+        const saved = api.createLocalSyncTask([{ ...match, status: 'synced', exists: true }], '70')
+        const [restored] = api.restoreLocalSyncTask(saved)
+        assert.equal(restored.exists, false)
+        assert.equal(restored.status, 'replace')
+    }
+    const unknown = api.normalize115File({ n: record.name, fid: '91', cid: '70' })
+    api.setRemoteSearchItems([unknown])
+    const [match] = await api.find115LocalSyncMatches([record], null, '70')
+    assert.equal(match.exists, true)
+    const healthy = api.normalize115File({ n: record.name, fid: '92', cid: '70', s: 1024 })
+    const zero = api.normalize115File({ n: record.name, fid: '90', cid: '70', s: 0 })
+    assert.equal(api.find115LocalSyncRemoteByRecord([zero, healthy], record).fileId, '92')
+})
+
+function videoUploadHarness({ sizes = [1024], failRename = false, originalSize = 0, abortAfterUpload = false } = {}) {
+    const rows = new Map()
+    const actions = []
+    const controller = new AbortController()
+    const file = new File([new Uint8Array(1024)], 'DSE-565.mp4', { lastModified: 12345 })
+    const normalize = (id, name, size) => api.normalize115File({ fid: id, n: name, s: size, cid: '70' })
+    if (originalSize !== null) rows.set('old', normalize('old', file.name, originalSize))
+    const ctx = vm.createContext({
+        File, URLSearchParams, DOMException, setTimeout, clearTimeout,
+        LOCAL_SYNC_CONFIRM_INTERVAL: 0, LOCAL_SYNC_CONFIRM_MAX_ATTEMPTS: 3,
+        get115FileNameKey: value => String(value || '').toLowerCase(),
+        request115FolderChildren: async () => Array.from(rows.values()),
+        init115LocalSyncUpload: async uploaded => {
+            assert.equal(uploaded.size, file.size)
+            assert.equal(uploaded.lastModified, file.lastModified)
+            const index = actions.filter(a => a.type === 'upload').length
+            const id = 'new-' + index
+            actions.push({ type: 'upload', id, name: uploaded.name })
+            rows.set(id, normalize(id, uploaded.name, sizes[Math.min(index, sizes.length - 1)]))
+            if (abortAfterUpload) controller.abort()
+            return { instant: true }
+        },
+        uploadLocalSyncToOss: async () => { throw new Error('unexpected OSS call') },
+        rename115LocalSyncFile: async (remote, name) => {
+            actions.push({ type: 'rename', id: remote.fileId })
+            if (failRename) throw new Error('rename failed')
+            rows.get(remote.fileId).name = name
+        },
+        delete115LocalSyncFile: async remote => {
+            assert.equal(remote.sizeBytes, 0)
+            assert.ok(Array.from(rows.values()).some(r => r.fileId !== remote.fileId && r.sizeBytesExact && r.sizeBytes === file.size))
+            actions.push({ type: 'recycle', id: remote.fileId })
+            rows.delete(remote.fileId)
+        }
+    })
+    vm.runInContext([
+        'is115ZeroByteVideo', 'find115LocalSyncRemoteByName', 'find115FileInFolder',
+        'waitFor115FileInFolder', 'getLocalSyncUploadName', 'upload115LocalVideo', 'uploadLocalSyncFile'
+    ].map(getDeclaration).join('\n') + '\nglobalThis.upload = uploadLocalSyncFile; globalThis.wait = waitFor115FileInFolder;', ctx)
+    const result = { record: { kind: 'video', code: 'DSE-565', name: file.name, file } }
+    return { rows, actions, result, controller, ctx,
+        run: () => ctx.upload(result, '70', null, null, null, { signal: controller.signal }) }
+}
+
+test('repairs an empty video only after a full-size temporary video is verified', async () => {
+    const h = videoUploadHarness()
+    const result = await h.run()
+    assert.equal(result.sizeBytes, 1024)
+    assert.equal(result.name, 'DSE-565.mp4')
+    assert.deepEqual(h.actions.map(a => a.type), ['upload', 'recycle', 'rename'])
+    assert.equal(h.rows.has('old'), false)
+    assert.equal(h.result.uploadName, '')
+})
+
+test('automatically retries one zero-byte upload and recycles only confirmed empty copies after success', async () => {
+    const h = videoUploadHarness({ sizes: [0, 1024] })
+    const remote = await h.run()
+    assert.equal(remote.sizeBytes, 1024)
+    const uploads = h.actions.filter(a => a.type === 'upload')
+    assert.equal(uploads.length, 2)
+    assert.notEqual(uploads[0].name, uploads[1].name)
+    assert.equal(h.rows.size, 1)
+})
+
+test('persistent zero-byte uploads stop after two attempts and preserve the original', async () => {
+    const h = videoUploadHarness({ sizes: [0] })
+    await assert.rejects(h.run(), error => error.code === 'ZERO_BYTE_VIDEO')
+    assert.equal(h.actions.filter(a => a.type === 'upload').length, 2)
+    assert.equal(h.actions.some(a => a.type === 'recycle' || a.type === 'rename'), false)
+    assert.equal(h.rows.has('old'), true)
+})
+
+test('waits for correct video size and refuses unknown or truncated uploaded videos', async () => {
+    for (const size of [undefined, 512]) {
+        const h = videoUploadHarness({ sizes: [size] })
+        await assert.rejects(h.run(), /大小.*本地/)
+        assert.equal(h.actions.filter(a => a.type === 'upload').length, 1)
+        assert.equal(h.rows.has('old'), true)
+    }
+    const h = videoUploadHarness()
+    let checks = 0
+    const query = h.ctx.request115FolderChildren
+    h.ctx.request115FolderChildren = async () => {
+        checks += 1
+        return [{ name: 'probe.mp4', sizeBytes: checks === 1 ? 0 : 1024, sizeBytesExact: true }]
+    }
+    assert.equal((await h.ctx.wait('70', 'probe.mp4', null, { intervalMs: 0, maxAttempts: 3, expectedSize: 1024 })).sizeBytes, 1024)
+    h.ctx.request115FolderChildren = query
+})
+
+test('rename failure preserves a verified temporary video and manual stop preserves the original', async () => {
+    const rename = videoUploadHarness({ failRename: true })
+    await assert.rejects(rename.run(), /rename failed/)
+    assert.equal(rename.rows.has('old'), false)
+    assert.equal(rename.rows.get('new-0').sizeBytes, 1024)
+    assert.match(rename.rows.get('new-0').name, /\.syncing-/)
+    const stopped = videoUploadHarness({ abortAfterUpload: true })
+    await assert.rejects(stopped.run(), error => error.name === 'AbortError')
+    assert.equal(stopped.actions.some(a => a.type === 'rename' || a.type === 'recycle'), false)
+})
+
+test('a healthy same-name video is protected even if it appears during a repair', async () => {
+    const h = videoUploadHarness({ originalSize: 2048 })
+    await assert.rejects(h.run(), /同名非空视频/)
+    assert.equal(h.rows.get('old').sizeBytes, 2048)
+    assert.equal(h.actions.some(a => a.type === 'recycle' || a.type === 'rename'), false)
+})
+
+test('a stale zero-byte task reaches the repair upload instead of being skipped by global search', async () => {
+    api.folderChildren.clear()
+    const record = { kind: 'video', code: 'DSE-565', name: 'DSE-565.mp4', size: 1024 }
+    const empty = api.normalize115File({ fid: '90', n: record.name, cid: '70', s: 0 })
+    api.setRemoteSearchItems([empty])
+    api.folderChildren.set('70', [empty])
+    const matches = await api.find115LocalSyncMatches([record], null, '70')
+    const result = await api.runSyncItems(matches, '')
+    assert.equal(result.uploads.length, 1)
+    assert.equal(result.matches[0].status, 'synced')
+})
+
+test('persists the temporary name before upload and resumes a complete temporary video without retransmitting', async () => {
+    const h = videoUploadHarness({ originalSize: null })
+    const checkpoints = []
+    await h.ctx.upload(h.result, '70', null, null, null, {
+        signal: h.controller.signal,
+        onCheckpoint: async () => {
+            assert.equal(h.actions.length, 0)
+            assert.match(h.result.uploadName, /\.syncing-/)
+            checkpoints.push(h.result.uploadName)
+        }
+    })
+    assert.equal(checkpoints.length, 1)
+    const resumed = videoUploadHarness()
+    resumed.result.uploadName = 'DSE-565.syncing-saved.mp4'
+    resumed.rows.set('saved', api.normalize115File({ fid: 'saved', cid: '70', n: resumed.result.uploadName, s: 1024 }))
+    assert.equal((await resumed.run()).sizeBytes, 1024)
+    assert.equal(resumed.actions.some(a => a.type === 'upload'), false)
+    assert.equal(resumed.rows.get('saved').name, 'DSE-565.mp4')
 })

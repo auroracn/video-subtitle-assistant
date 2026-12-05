@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         视频字幕一体助手
 // @namespace    local.missav.video-subtitle-assistant
-// @version      2026.12.01.1
+// @version      2026.12.05.1
 // @description  MissAV 视频最高分辨率下载、断点续传、115网盘番号查找、本地媒体字幕同步、磁力搜索与字幕搜索、预览、加载、倍速助手
 // @author       local merge
 // @license      MIT
@@ -3140,6 +3140,7 @@
         const sizeValue = item && (item.file_size ?? item.size ?? item.fsize ?? item.s ?? item.fileSize ?? item.size_bytes)
         const sizeBytes = parse115SizeBytes(sizeValue)
         const sizeBytesExact = /^\d+$/.test(String(sizeValue ?? '').trim().replace(/,/g, ''))
+        const sizeBytesKnown = sizeBytesExact || /^\d+(?:\.\d+)?\s*(?:[KMGT]i?B|B)$/i.test(String(sizeValue ?? '').trim())
         const sha1 = String(item && (item.sha1 || item.sha || item.file_sha1) || '').trim().toLowerCase()
         const path = String(item && (item.parent_name || item.path || item.parent_path) || '').trim()
         const parentName = String(item && (item.parent_name || item.parentName) || '').trim()
@@ -3162,7 +3163,7 @@
             : ''
         const fileValue = item && (item.file_id ?? item.fid ?? item.id)
         const fileId = fileValue === undefined || fileValue === null ? '' : String(fileValue).trim()
-        return { name: name || '未命名文件', pickCode, sizeBytes, sizeBytesExact, sha1, path, parentName, parentCid, folderCid, fileId, isFolder, isImage, isVideo }
+        return { name: name || '未命名文件', pickCode, sizeBytes, sizeBytesExact, sizeBytesKnown, sha1, path, parentName, parentCid, folderCid, fileId, isFolder, isImage, isVideo }
     }
 
     function parse115SizeBytes(value) {
@@ -3668,6 +3669,7 @@
                 parentCid: item.remote.parentCid,
                 sizeBytes: item.remote.sizeBytes,
                 sizeBytesExact: item.remote.sizeBytesExact,
+                sizeBytesKnown: item.remote.sizeBytesKnown,
                 sha1: item.remote.sha1,
                 pickCode: item.remote.pickCode,
                 isVideo: item.remote.isVideo,
@@ -3695,13 +3697,14 @@
         const rawItems = task && Array.isArray(task.items) ? task.items : []
         return rawItems.map(saved => {
             const record = Object.assign({}, saved && saved.record || {})
-            const status = saved && saved.status === 'syncing' ? 'pending' : String(saved && saved.status || 'pending')
+            const needsRepair = is115ZeroByteVideo(record, saved && saved.remote)
+            const status = needsRepair ? 'replace' : saved && saved.status === 'syncing' ? 'pending' : String(saved && saved.status || 'pending')
             return {
                 record: record,
                 status: status,
                 selected: !saved || saved.selected !== false,
-                replaceExisting: Boolean(saved && saved.replaceExisting),
-                exists: Boolean(saved && (saved.exists || status === 'exists' || status === 'synced')),
+                replaceExisting: needsRepair || Boolean(saved && saved.replaceExisting),
+                exists: !needsRepair && Boolean(saved && (saved.exists || status === 'exists' || status === 'synced')),
                 remote: saved && saved.remote || null,
                 folderCid: String(saved && saved.folderCid || ''),
                 uploadName: String(saved && saved.uploadName || ''),
@@ -3820,10 +3823,16 @@
     function find115LocalSyncRemoteByRecord(items, record) {
         const list = (Array.isArray(items) ? items : []).filter(item => item && !item.isFolder)
         const expectedKind = record && record.kind
-        return list.find(item =>
+        const matches = list.filter(item =>
             get115FileNameKey(item.name) === get115FileNameKey(record && record.name) &&
             (expectedKind === 'video' ? item.isVideo : !item.isVideo)
-        ) || null
+        )
+        return matches.find(item => !is115ZeroByteVideo(record, item)) || matches[0] || null
+    }
+
+    function is115ZeroByteVideo(record, remote) {
+        return Boolean(record && record.kind === 'video' && remote && !remote.isFolder &&
+            (remote.sizeBytesExact || remote.sizeBytesKnown) && remote.sizeBytes === 0)
     }
 
     function find115LocalSyncScopedRemoteByRecord(items, record, records, code) {
@@ -3897,7 +3906,7 @@
             const found = group.map(record => find115LocalSyncScopedRemoteByRecord(remoteItems, record, group, code))
             let folderItems = []
             let folderError = null
-            if (!remoteError && group.some((record, index) => !found[index] || record.preferSubtitle)) {
+            if (!remoteError && group.some((record, index) => !found[index] || record.preferSubtitle || is115ZeroByteVideo(record, found[index]))) {
                 try {
                     const folderCid = await resolve115LocalSyncFolder(code, group, remoteItems, targetCid, { lookupOnly: true, readFolder })
                     if (folderCid) folderItems = await readFolder(folderCid)
@@ -3907,14 +3916,14 @@
                 const remote = find115LocalSyncRemoteByRecord(folderItems, record) || found[index]
                 let checkError = remoteError || (!remote && folderError)
                 let replaceExisting = false
-                try { replaceExisting = await shouldReplace115LocalSubtitle(record, remote) } catch (error) { checkError = error }
+                try { replaceExisting = is115ZeroByteVideo(record, remote) || await shouldReplace115LocalSubtitle(record, remote) } catch (error) { checkError = error }
                 matches.push({
                     record: record,
                     remote: remote,
                     exists: Boolean(remote) && !replaceExisting && !checkError,
                     replaceExisting: replaceExisting,
                     status: checkError ? 'check-error' : replaceExisting ? 'replace' : remote ? 'exists' : 'pending',
-                    error: checkError ? (checkError.message || '115 查询失败') : ''
+                    error: checkError ? (checkError.message || '115 查询失败') : is115ZeroByteVideo(record, remote) ? '115视频为0字节，请同步补传' : ''
                 })
             }
             completed += 1
@@ -4115,20 +4124,33 @@
             ? Math.max(1, Math.floor(Number(config.maxAttempts)))
             : LOCAL_SYNC_CONFIRM_MAX_ATTEMPTS
         const signal = config.signal
+        let zeroChecks = 0
+        let lastSizeError = null
         let attempt = 0
         while (attempt < maxAttempts) {
             if (signal && signal.aborted) throw new DOMException('同步已停止', 'AbortError')
             attempt += 1
             try {
-                const remote = await find115FileInFolder(parentCid, name)
+                const remote = config.expectedFileId
+                    ? (await request115FolderChildren(parentCid)).find(item => !item.isFolder && String(item.fileId) === String(config.expectedFileId) && get115FileNameKey(item.name) === get115FileNameKey(name))
+                    : await find115FileInFolder(parentCid, name)
                 if (signal && signal.aborted) throw new DOMException('同步已停止', 'AbortError')
-                if (remote) return remote
-                if (typeof onCheck === 'function') onCheck(attempt, null)
+                if (remote) {
+                    if (!config.expectedSize || remote.sizeBytesExact && remote.sizeBytes === config.expectedSize) return remote
+                    const isZero = is115ZeroByteVideo({ kind: 'video' }, remote)
+                    zeroChecks = isZero ? zeroChecks + 1 : 0
+                    lastSizeError = new Error(isZero ? '115视频仍为0字节' : '115视频大小尚未与本地一致（本地 ' + config.expectedSize + ' 字节，115 ' + (remote.sizeBytesExact ? remote.sizeBytes + ' 字节' : '大小未确认') + '）')
+                    if (zeroChecks >= 2) {
+                        lastSizeError.code = 'ZERO_BYTE_VIDEO'
+                        throw lastSizeError
+                    }
+                } else zeroChecks = 0
+                if (typeof onCheck === 'function') onCheck(attempt, lastSizeError)
             } catch (error) {
                 if (signal && signal.aborted) throw new DOMException('同步已停止', 'AbortError')
                 const status = Number(error && error.status) || 0
                 const permanentClientError = status >= 400 && status < 500 && status !== 429
-                if (error && error.type === 'auth' || permanentClientError) throw error
+                if (error && (error.type === 'auth' || error.code === 'ZERO_BYTE_VIDEO') || permanentClientError) throw error
                 if (typeof onCheck === 'function') onCheck(attempt, error)
             }
             if (attempt >= maxAttempts) break
@@ -4150,7 +4172,7 @@
                 signal && signal.addEventListener('abort', abort, { once: true })
             })
         }
-        throw new Error('115入库核对超时：' + name + '；已检查 ' + attempt + ' 次')
+        throw new Error('115入库核对超时：' + name + '；已检查 ' + attempt + ' 次' + (lastSizeError ? '；' + lastSizeError.message : ''))
     }
 
     function describe115UploadFailure(error, uploadResponse, fileName) {
@@ -4189,6 +4211,7 @@
         const record = result.record
         const file = options?.file || (record.fileHandle?.getFile ? await record.fileHandle.getFile() : record.file)
         if (!file || !file.size) throw new Error('无法读取本地文件：' + record.name)
+        if (record.kind === 'video') return upload115LocalVideo(result, folderCid, file, onProgress, onCheck, signal, options?.onCheckpoint)
         const shouldReplace = Boolean(replaceRemote && record.kind === 'subtitle')
         const tempName = shouldReplace ? getLocalSyncUploadName(result) : record.name
         if (shouldReplace) result.uploadName = tempName
@@ -4220,6 +4243,62 @@
             return finalRemote
         }
         return remote
+    }
+
+    async function upload115LocalVideo(result, folderCid, file, onProgress, onCheck, signal, onCheckpoint) {
+        const record = result.record
+        const emptyFiles = new Map()
+        let verified = null
+        // 临时视频完成并核对字节数后才恢复原名，防止空文件提前被查重逻辑接受。
+        for (let attempt = 0; attempt < 2; attempt += 1) {
+            if (signal && signal.aborted) throw new DOMException('同步已停止', 'AbortError')
+            if (!result.uploadName) {
+                result.uploadName = getLocalSyncUploadName(result).replace('.syncing-', '.syncing-' + Math.random().toString(36).slice(2, 8) + '-')
+            }
+            let existing = await find115FileInFolder(folderCid, result.uploadName)
+            if (is115ZeroByteVideo(record, existing)) {
+                if (existing.fileId) emptyFiles.set(String(existing.fileId), existing)
+                result.uploadName = ''
+                result.uploadName = getLocalSyncUploadName(result).replace('.syncing-', '.syncing-' + Math.random().toString(36).slice(2, 8) + '-')
+                existing = null
+            }
+            if (!existing) {
+                if (typeof onCheckpoint === 'function') await onCheckpoint()
+                if (signal && signal.aborted) throw new DOMException('同步已停止', 'AbortError')
+                const uploadFile = new File([file], result.uploadName, { type: file.type || 'application/octet-stream', lastModified: file.lastModified })
+                const uploadInfo = await init115LocalSyncUpload(uploadFile, folderCid)
+                if (!uploadInfo.instant) await uploadLocalSyncToOss(uploadFile, uploadInfo, onProgress, signal)
+            }
+            try {
+                verified = await waitFor115FileInFolder(folderCid, result.uploadName, onCheck, { signal, expectedSize: file.size })
+                break
+            } catch (error) {
+                if (error.code !== 'ZERO_BYTE_VIDEO' || attempt === 1) throw error
+                const empty = await find115FileInFolder(folderCid, result.uploadName)
+                if (is115ZeroByteVideo(record, empty) && empty.fileId) emptyFiles.set(String(empty.fileId), empty)
+                result.uploadName = ''
+                if (typeof onCheck === 'function') onCheck(0, new Error('115视频连续两次核验为0字节，正在自动重传一次'))
+            }
+        }
+        if (signal && signal.aborted) throw new DOMException('同步已停止', 'AbortError')
+        const original = await find115FileInFolder(folderCid, record.name)
+        if (original && !is115ZeroByteVideo(record, original)) {
+            throw new Error('补传期间出现了同名非空视频，已保留核验完成的临时视频：' + result.uploadName)
+        }
+        if (signal && signal.aborted) throw new DOMException('同步已停止', 'AbortError')
+        // 健康副本已核验，先释放空文件占用的名称，兼容禁止同目录重名的情况。
+        if (original) await delete115LocalSyncFile(original, folderCid)
+        await rename115LocalSyncFile(verified, record.name)
+        const finalRemote = await waitFor115FileInFolder(folderCid, record.name, onCheck, {
+            signal, expectedSize: file.size, expectedFileId: verified.fileId
+        })
+        for (const fileId of emptyFiles.keys()) {
+            if (signal && signal.aborted) throw new DOMException('同步已停止', 'AbortError')
+            const current = (await request115FolderChildren(folderCid)).find(item => String(item.fileId) === fileId)
+            if (is115ZeroByteVideo(record, current)) await delete115LocalSyncFile(current, folderCid)
+        }
+        result.uploadName = ''
+        return finalRemote
     }
 
     function normalize115SubtitleFileName(name) {
@@ -4314,6 +4393,7 @@
 
     function applyLocalSyncRemoteToSameName(state, sourceItem, remote, status) {
         if (!state || !sourceItem || !sourceItem.record) return
+        if (is115ZeroByteVideo(sourceItem.record, remote)) throw new Error('115视频为0字节，未完成同步，请补传')
         const key = get115FileNameKey(sourceItem.record.name)
         ;(state.matches || []).forEach(item => {
             if (!item || !item.record || get115FileNameKey(item.record.name) !== key) return
@@ -4989,7 +5069,7 @@
                     meta.className = 'missav-115-local-file-meta'
                     const priorityText = item.record.isPriorityDuplicate ? ' · 高优先级目录' : ''
                     const remoteText = item.remote
-                        ? ' · 115 ' + format115FileSize(item.remote.sizeBytes) + ' · ' + item.remote.name
+                        ? ' · 115 ' + (is115ZeroByteVideo(item.record, item.remote) ? '0 B' : format115FileSize(item.remote.sizeBytes)) + ' · ' + item.remote.name
                         : ''
                     meta.textContent = (item.record.kind === 'video' ? '视频 ' : '字幕 ') + '本地 ' + formatLocalSyncSize(item.record.size) + priorityText + remoteText
                     meta.title = item.remote && item.remote.name ? item.remote.name : ''
@@ -4997,7 +5077,7 @@
                     row.appendChild(info)
                     const stateText = document.createElement('span')
                     stateText.className = 'missav-115-local-file-state ' + (item.status === 'exists' || item.status === 'synced' || item.status === 'replace' ? item.status : item.status === 'check-error' || item.status === 'failed' || item.status === 'paused' ? 'error' : '')
-                    stateText.textContent = item.exists ? '已存在' : item.status === 'syncing' ? '同步中' : item.status === 'synced' ? '已同步' : item.status === 'replace' ? '优先替换' : item.status === 'check-error' ? '查询失败' : item.status === 'failed' ? '失败' : item.status === 'paused' ? '已停止' : '待同步'
+                    stateText.textContent = item.exists ? '已存在' : item.status === 'syncing' ? '同步中' : item.status === 'synced' ? '已同步' : item.status === 'replace' ? (is115ZeroByteVideo(item.record, item.remote) ? '0KB待补传' : '优先替换') : item.status === 'check-error' ? '查询失败' : item.status === 'failed' ? '失败' : item.status === 'paused' ? '已停止' : '待同步'
                     stateText.title = item.error || (item.remote && item.remote.name) || ''
                     row.appendChild(stateText)
                     if (!item.exists && item.status === 'syncing') {
@@ -5196,7 +5276,7 @@
                             .map(match => match.record)
                         const freshRemote = find115LocalSyncScopedRemoteByRecord(freshItems, item.record, groupRecords, item.record.code)
                         const wantsReplacement = item.replaceExisting && item.record.kind === 'subtitle' && item.record.preferSubtitle
-                        if (freshRemote && !wantsReplacement) {
+                        if (freshRemote && !wantsReplacement && !is115ZeroByteVideo(item.record, freshRemote)) {
                             applyLocalSyncRemoteToSameName(state, item, freshRemote, 'exists')
                             await enqueueLocalSyncSnapshot(state, 'running')
                             state.renderCurrent()
@@ -5218,7 +5298,7 @@
                         const replaceRemote = wantsReplacement && await shouldReplace115LocalSubtitle(item.record, remoteInFolder, file)
                             ? remoteInFolder : null
                         if (controller.signal.aborted) throw new DOMException('同步已停止', 'AbortError')
-                        if (remoteInFolder && !replaceRemote) {
+                        if (remoteInFolder && !replaceRemote && !is115ZeroByteVideo(item.record, remoteInFolder)) {
                             applyLocalSyncRemoteToSameName(state, item, remoteInFolder, 'exists')
                             return
                         }
@@ -5228,8 +5308,8 @@
                         item.remote = await uploadLocalSyncFile(item, folderCid, event => {
                             if (event && event.total) state.setStatusCurrent('正在上传 ' + item.record.name + '：' + Math.round(event.loaded / event.total * 100) + '%', 'warn')
                         }, replaceRemote, (attempt, error) => {
-                            state.setStatusCurrent('持续检测 ' + item.record.name + ' 是否已完成（第 ' + attempt + ' 次）' + (error ? '，网络暂时异常，继续重试' : ''), 'warn')
-                        }, { signal: controller.signal, file: file })
+                            state.setStatusCurrent('持续检测 ' + item.record.name + ' 是否已完成（第 ' + attempt + ' 次）' + (error ? '，' + error.message : ''), 'warn')
+                        }, { signal: controller.signal, file: file, onCheckpoint: () => enqueueLocalSyncSnapshot(state, 'running') })
                         applyLocalSyncRemoteToSameName(state, item, item.remote, 'synced')
                     } catch (error) {
                         const stopped = item.syncStopRequested || controller.signal.aborted || error && error.name === 'AbortError'
