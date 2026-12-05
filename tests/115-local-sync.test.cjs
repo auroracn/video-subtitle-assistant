@@ -688,25 +688,47 @@ test('persists the temporary name before upload and resumes a complete temporary
     assert.equal(resumed.rows.get('saved').name, 'DSE-565.mp4')
 })
 
-test('native upload targets the resolved folder and verifies the actual file before recycling the empty backup', async () => {
+test('native upload deletes the zero-byte original before opening the picker without renaming it', async () => {
     const h = videoUploadHarness()
     const opened = []
+    h.ctx.delete115LocalSyncFile = async remote => {
+        assert.equal(remote.sizeBytes, 0)
+        h.actions.push({ type: 'recycle', id: remote.fileId })
+        h.rows.delete(remote.fileId)
+    }
     h.ctx.unsafeWindow = { Core: { Upload: { Open(cid) {
         opened.push(cid)
-        assert.match(h.rows.get('old').name, /\.empty-old\.mp4$/)
+        assert.equal(h.rows.has('old'), false)
         h.rows.set('native', api.normalize115File({ fid: 'native', cid, n: 'DSE-565.mp4', s: 1024 }))
     } } } }
-    const checkpoints = []
     const remote = await h.ctx.upload(h.result, '70', null, null, null, {
-        uploadMode: 'native', signal: h.controller.signal,
-        onCheckpoint: async () => checkpoints.push(h.result.nativeEmptyFile.fileId)
+        uploadMode: 'native', signal: h.controller.signal
     })
     assert.deepEqual(opened, ['70'])
-    assert.deepEqual(checkpoints, ['old'])
     assert.equal(remote.sizeBytes, 1024)
-    assert.equal(h.actions.some(action => action.type === 'upload'), false)
+    assert.deepEqual(h.actions.map(action => action.type), ['recycle'])
     assert.equal(h.rows.has('old'), false)
-    assert.equal(h.result.nativeEmptyFile, null)
+})
+
+test('native upload removes an empty backup saved by a previous version before opening the picker', async () => {
+    const h = videoUploadHarness()
+    h.rows.get('old').name = 'DSE-565.empty-old.mp4'
+    h.result.nativeEmptyFile = { ...h.rows.get('old') }
+    h.ctx.delete115LocalSyncFile = async remote => {
+        assert.equal(remote.sizeBytes, 0)
+        h.rows.delete(remote.fileId)
+    }
+    let saved = false
+    h.ctx.unsafeWindow = { Core: { Upload: { Open(cid) {
+        assert.equal(h.rows.has('old'), false)
+        assert.equal(saved, true)
+        h.rows.set('native', api.normalize115File({ fid: 'native', cid, n: 'DSE-565.mp4', s: 1024 }))
+    } } } }
+    await h.ctx.upload(h.result, '70', null, null, null, {
+        uploadMode: 'native',
+        onCheckpoint: async () => { assert.equal(h.result.nativeEmptyFile, null); saved = true }
+    })
+    assert.equal(h.actions.some(action => action.type === 'rename'), false)
 })
 
 test('an unavailable native upload entry fails before renaming the empty video', async () => {

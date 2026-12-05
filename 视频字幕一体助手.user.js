@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         视频字幕一体助手
 // @namespace    local.missav.video-subtitle-assistant
-// @version      2026.12.05.2
+// @version      2026.12.05.3
 // @description  MissAV 视频最高分辨率下载、断点续传、115网盘番号查找、本地媒体字幕同步、磁力搜索与字幕搜索、预览、加载、倍速助手
 // @author       local merge
 // @license      MIT
@@ -4099,26 +4099,21 @@
     async function upload115NativeVideo(result, folderCid, file, onCheck, signal, onCheckpoint) {
         const uploader = get115NativeUploadEntry()
         if (signal?.aborted) throw new DOMException('同步已停止', 'AbortError')
+        if (result.nativeEmptyFile) {
+            await recycle115ZeroByteVideo(result.nativeEmptyFile)
+            result.nativeEmptyFile = null
+            if (typeof onCheckpoint === 'function') await onCheckpoint()
+        }
         const original = await find115FileInFolder(folderCid, result.record.name)
         if (original && !is115ZeroByteVideo(result.record, original)) return original
         if (original) {
-            // 保留原空文件，释放原名供客户端选择的本地视频使用。
-            const backupName = original.name.replace(/(\.[^.]+)$/, '.empty-' + original.fileId + '$1')
-            result.nativeEmptyFile = { ...original, parentCid: String(folderCid), name: backupName }
-            if (typeof onCheckpoint === 'function') await onCheckpoint()
             if (signal?.aborted) throw new DOMException('同步已停止', 'AbortError')
-            await rename115LocalSyncFile(original, backupName)
+            await recycle115ZeroByteVideo({ ...original, parentCid: String(folderCid) })
         }
         if (signal?.aborted) throw new DOMException('同步已停止', 'AbortError')
         uploader.Open(String(folderCid), false, '')
         if (typeof onCheck === 'function') onCheck(0, new Error('115原生上传已打开，请选择 ' + result.record.name + '；在115上传任务中管理暂停或取消'))
-        const remote = await waitFor115FileInFolder(folderCid, result.record.name, onCheck, { signal, expectedSize: file.size })
-        if (result.nativeEmptyFile) {
-            if (signal?.aborted) throw new DOMException('同步已停止', 'AbortError')
-            await recycle115ZeroByteVideo(result.nativeEmptyFile)
-            result.nativeEmptyFile = null
-        }
-        return remote
+        return waitFor115FileInFolder(folderCid, result.record.name, onCheck, { signal, expectedSize: file.size })
     }
 
     async function find115FolderByName(parentCid, folderName) {
@@ -5487,15 +5482,11 @@
                         const wantsReplacement = item.replaceExisting && item.record.kind === 'subtitle' && item.record.preferSubtitle
                         if (!item.repairFolderCid && freshRemote && !wantsReplacement && !is115ZeroByteVideo(item.record, freshRemote)) {
                             if (item.nativeEmptyFile) {
-                                const confirmed = await waitFor115FileInFolder(item.nativeEmptyFile.parentCid, item.record.name, null, {
-                                    signal: controller.signal, expectedSize: item.record.size
-                                })
+                                if (controller.signal.aborted) throw new DOMException('同步已停止', 'AbortError')
                                 await recycle115ZeroByteVideo(item.nativeEmptyFile)
                                 item.nativeEmptyFile = null
-                                applyLocalSyncRemoteToSameName(state, item, confirmed, 'synced')
-                            } else {
-                                applyLocalSyncRemoteToSameName(state, item, freshRemote, 'exists')
                             }
+                            applyLocalSyncRemoteToSameName(state, item, freshRemote, 'exists')
                             await enqueueLocalSyncSnapshot(state, 'running')
                             state.renderCurrent()
                             return
