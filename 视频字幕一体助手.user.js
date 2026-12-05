@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         视频字幕一体助手
 // @namespace    local.missav.video-subtitle-assistant
-// @version      2026.12.06.1
+// @version      2026.12.06.2
 // @description  MissAV 视频最高分辨率下载、断点续传、115网盘番号查找、本地媒体字幕同步、磁力搜索与字幕搜索、预览、加载、倍速助手
 // @author       local merge
 // @license      MIT
@@ -79,7 +79,7 @@
 (function () {
     if (/(^|\.)115\.com$/i.test(location.hostname) &&
         (window.top !== window || !/^(?:www\.)?115\.com$/i.test(location.hostname))) return
-    const VIDEO_SCRIPT_VERSION = '2026.12.06.1'
+    const VIDEO_SCRIPT_VERSION = '2026.12.06.2'
     console.log('[MissAV 下载] 脚本版本 ' + VIDEO_SCRIPT_VERSION + ' 已加载')
     function fetchTextViaGM(url, signal) {
         return new Promise((resolve, reject) => {
@@ -2734,9 +2734,18 @@
 
     function is115LoginFailure(response, data) {
         const status = Number(response && response.status) || 0
-        if (status === 401 || status === 403) return true
-        const text = JSON.stringify(data || {})
-        return /未登录|登录已过期|请先登录|login|auth|990001/i.test(text)
+        if (status === 401) return true
+        if (data && (data.state === true || data.state === 1)) return false
+        // 成功列表也有is_login、权限、缩略图签名和任意文件名，不能全文搜索login/auth。
+        const errors = [data]
+        if (data?.data && !Array.isArray(data.data) && typeof data.data === 'object') errors.push(data.data)
+        return errors.some(error => {
+            if (!error || typeof error !== 'object') return false
+            if (['errno', 'errNo', 'errcode', 'error_code', 'code', 'msg_code'].some(key => String(error[key] || '').trim() === '990001')) return true
+            if (error.is_login === false || error.is_login === 0 || error.is_login === '0') return true
+            return ['error_msg', 'error', 'message', 'msg'].some(key => typeof error[key] === 'string' &&
+                /未登[录陆]|登[录陆].{0,8}(?:过期|失效|超时)|请.{0,4}登[录陆]|not\s+logged\s+in|login\s+required|please\s+(?:log\s*in|login)|authentication\s+required|session\s+(?:expired|invalid)|^(?:login|auth|not_login|login_expired|unauthorized)$/i.test(error[key]))
+        })
     }
 
     function request115CloudSearch(keyword) {

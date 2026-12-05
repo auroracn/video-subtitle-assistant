@@ -165,6 +165,47 @@ vm.runInContext(`
 
 const api = context.api
 
+test('successful 115 responses cannot be mistaken for logged-out responses by file metadata', () => {
+    const ctx = vm.createContext({})
+    vm.runInContext(getDeclaration('is115LoginFailure') + '\nglobalThis.check = is115LoginFailure;', ctx)
+    const response = { status: 200 }
+    for (const metadata of [
+        { is_login: 1 },
+        { data: [{ n: 'login-test.mp4', fid: '1990001123' }] },
+        { data: [{ n: 'AUTH-101.mp4', thumb: 'https://example.invalid/?auth_key=mock' }] }
+    ]) {
+        assert.equal(ctx.check(response, { state: true, ...metadata }), false)
+    }
+})
+
+test('115 login checks use explicit auth errors and keep permission denials separate', () => {
+    const ctx = vm.createContext({})
+    vm.runInContext(getDeclaration('is115LoginFailure') + '\nglobalThis.check = is115LoginFailure;', ctx)
+    for (const payload of [
+        { state: false, errno: 990001 },
+        { state: false, error: '请先登录' },
+        { state: false, error: 'not logged in' },
+        { state: false, data: { code: '990001' } }
+    ]) assert.equal(ctx.check({ status: 200 }, payload), true)
+    assert.equal(ctx.check({ status: 401 }, {}), true)
+    assert.equal(ctx.check({ status: 403 }, { state: false, message: '没有删除权限' }), false)
+    assert.equal(ctx.check({ status: 200 }, { data: [{ n: 'authentication.mp4' }], is_login: 1 }), false)
+})
+
+test('actual page request accepts successful file-list JSON containing login and authorization fields', async () => {
+    const payload = { state: true, count: 1, is_login: 1, data: [{ fid: 'demo', n: 'AUTH-101.mp4' }] }
+    const ctx = vm.createContext({ AbortController, setTimeout, clearTimeout,
+        get115PageFetch: () => async (url, options) => {
+            assert.equal(options.credentials, 'include')
+            return { status: 200, text: async () => JSON.stringify(payload) }
+        }
+    })
+    vm.runInContext(getDeclaration('is115LoginFailure') + getDeclaration('request115JsonFromPage') + '\nglobalThis.request = request115JsonFromPage;', ctx)
+    const result = await ctx.request('GET', 'https://webapi.115.com/files?cid=70')
+    assert.equal(result.state, true)
+    assert.equal(result.data[0].fid, 'demo')
+})
+
 function webUploadHarness({ defer = false, error = false } = {}) {
     const calls = { files: [], starts: 0, stops: 0, destroys: 0, removes: 0 }
     let callback
