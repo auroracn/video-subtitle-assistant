@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         视频字幕一体助手
 // @namespace    local.missav.video-subtitle-assistant
-// @version      2026.12.05.4
+// @version      2026.12.05.5
 // @description  MissAV 视频最高分辨率下载、断点续传、115网盘番号查找、本地媒体字幕同步、磁力搜索与字幕搜索、预览、加载、倍速助手
 // @author       local merge
 // @license      MIT
@@ -4087,13 +4087,42 @@
     function get115NativeUploadEntry() {
         const page = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window
         const candidates = [page]
-        try { if (page.top !== page) candidates.push(page.top) } catch (error) {}
-        for (const candidate of candidates) {
+        const visited = new Set()
+        let legacyEntry = null
+        // 115文件列表可能在子页面；原生插件与旧版网页包装器不一定在同一个窗口。
+        for (let index = 0; index < candidates.length && index < 32; index += 1) {
+            const candidate = candidates[index]
+            if (!candidate || visited.has(candidate)) continue
+            visited.add(candidate)
             try {
-                if (typeof candidate.Core?.Upload?.Open === 'function') return candidate.Core.Upload
+                const client = candidate.uploadInterface || candidate.Core?.Update115
+                if (typeof client?.uploadBySelecting === 'function') {
+                    return {
+                        Open(cid, group, name) {
+                            const config = encodeURI(JSON.stringify({
+                                type: 2, cid: String(cid), cname: String(name || ''), gid: '1', group_id: ''
+                            }))
+                            return client.uploadBySelecting(config)
+                        }
+                    }
+                }
+            } catch (error) {}
+            try {
+                if (!legacyEntry && typeof candidate.Core?.Upload?.Open === 'function') legacyEntry = candidate.Core.Upload
+            } catch (error) {}
+            try {
+                if (candidate.top && !visited.has(candidate.top) && candidates.length < 32) candidates.push(candidate.top)
+                if (candidate.parent && !visited.has(candidate.parent) && candidates.length < 32) candidates.push(candidate.parent)
+            } catch (error) {}
+            try {
+                for (let frame = 0; frame < candidate.frames.length && candidates.length < 32; frame += 1) {
+                    const child = candidate.frames[frame]
+                    if (!visited.has(child)) candidates.push(child)
+                }
             } catch (error) {}
         }
-        throw new Error('当前页面没有115原生上传入口，请打开115网盘文件列表后重试')
+        if (legacyEntry) return legacyEntry
+        throw new Error('未发现115浏览器上传接口 uploadInterface.uploadBySelecting 或旧版网页上传入口；已检查当前页、父级及可访问子页面。请打开115浏览器的网盘文件列表，或选择面板中的“脚本上传”')
     }
 
     async function upload115NativeVideo(result, folderCid, file, onCheck, signal, onCheckpoint) {

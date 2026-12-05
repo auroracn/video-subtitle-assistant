@@ -734,7 +734,7 @@ test('native upload removes an empty backup saved by a previous version before o
 test('an unavailable native upload entry fails before renaming the empty video', async () => {
     const h = videoUploadHarness()
     h.ctx.unsafeWindow = {}
-    await assert.rejects(h.ctx.upload(h.result, '70', null, null, null, { uploadMode: 'native' }), /原生上传入口/)
+    await assert.rejects(h.ctx.upload(h.result, '70', null, null, null, { uploadMode: 'native' }), /uploadInterface/)
     assert.equal(h.rows.get('old').name, 'DSE-565.mp4')
     assert.equal(h.actions.length, 0)
 })
@@ -886,4 +886,46 @@ test('a closed local-sync panel defers rendering a large restored file list', ()
     })
     vm.runInContext(source.slice(start, end) + '\nrender();', ctx)
     assert.equal(updates, 1)
+})
+
+test('native upload calls the browser plugin directly when Core.Upload.Open is absent', () => {
+    let config
+    const plugin = { uploadBySelecting(value) {
+        assert.equal(this, plugin)
+        config = JSON.parse(decodeURI(value))
+    } }
+    const page = { uploadInterface: plugin }
+    const ctx = vm.createContext({ unsafeWindow: page })
+    vm.runInContext(getDeclaration('get115NativeUploadEntry') + '\nget115NativeUploadEntry().Open("70", false, "DSE-565 文件夹");', ctx)
+    assert.deepEqual(config, { type: 2, cid: '70', cname: 'DSE-565 文件夹', gid: '1', group_id: '' })
+})
+
+test('native detection finds a same-origin child frame and skips inaccessible frames', () => {
+    let called = false
+    const inaccessible = new Proxy({}, { get() { throw new Error('cross origin') } })
+    const child = { uploadInterface: { uploadBySelecting() { called = true } }, frames: [] }
+    const top = { frames: [inaccessible, { frames: [child] }] }
+    child.top = top
+    const ctx = vm.createContext({ unsafeWindow: top })
+    vm.runInContext(getDeclaration('get115NativeUploadEntry') + '\nget115NativeUploadEntry().Open("70");', ctx)
+    assert.equal(called, true)
+})
+
+test('native detection prefers a client bridge in the parent over an old web wrapper', () => {
+    let bridgeCalls = 0
+    const parent = { Core: { Update115: { uploadBySelecting() { bridgeCalls += 1 } } } }
+    const page = { parent, Core: { Upload: { Open() { throw new Error('should prefer the client') } } } }
+    const ctx = vm.createContext({ unsafeWindow: page })
+    vm.runInContext(getDeclaration('get115NativeUploadEntry') + '\nget115NativeUploadEntry().Open("70");', ctx)
+    assert.equal(bridgeCalls, 1)
+})
+
+test('native detection keeps the old web wrapper receiver and handles cyclic frame graphs', () => {
+    let called = false
+    const wrapper = { Open() { assert.equal(this, wrapper); called = true } }
+    const page = { Core: { Upload: wrapper }, frames: [] }
+    page.top = page; page.parent = page; page.frames.push(page)
+    const ctx = vm.createContext({ unsafeWindow: page })
+    vm.runInContext(getDeclaration('get115NativeUploadEntry') + '\nget115NativeUploadEntry().Open("70");', ctx, { timeout: 1000 })
+    assert.equal(called, true)
 })
