@@ -114,7 +114,7 @@ vm.runInContext(`
     async function clearLocalSyncTask() {}
 ` + declarations + `
 ` + taskDeclarations + `
-    async function runSyncItems(matches, targetCid) {
+    async function runSyncItems(matches, targetCid, uploadBehavior) {
         const uploads = []
         const state = {
             directories: [{}], matches, folderPromises: new Map(), syncingItems: new Map(), syncing: false,
@@ -132,6 +132,7 @@ vm.runInContext(`
         const notifyLocalSyncChanged = () => {}
         const uploadLocalSyncFile = async (item, cid, onProgress, replaceRemote) => {
             uploads.push({ name: item.record.name, cid, replaced: Boolean(replaceRemote) })
+            if (uploadBehavior) await uploadBehavior(item)
             return { name: item.record.name, parentCid: cid, isVideo: item.record.kind === 'video' }
         }
 ` + syncAction + `
@@ -163,6 +164,201 @@ vm.runInContext(`
 `, context)
 
 const api = context.api
+
+function webUploadHarness({ defer = false, error = false } = {}) {
+    const calls = { files: [], starts: 0, stops: 0, destroys: 0, removes: 0 }
+    let callback
+    let config
+    const instance = {
+        div: '#div_test', addFile(files) { calls.files.push(...files) },
+        start() {
+            calls.starts += 1
+            config.changeProgress(0.5)
+            queueMicrotask(() => error
+                ? config.uploadError(null, { result: { message: 'upload rejected' } })
+                : config.uploadSuccess(calls.files[0], { state: true, data: { file_id: 'uploaded' } }))
+        },
+        stop() { calls.stops += 1 }, destroy() { calls.destroys += 1 }
+    }
+    class OfficialUploader {
+        getPlupload(fn, options) {
+            callback = fn
+            config = options
+            calls.params = options.params()
+            if (!defer) fn(instance)
+        }
+    }
+    const page = { USER_ID: '1001', frames: [], oofUtil: { ossUpload: OfficialUploader },
+        document: { querySelector() { return { remove() { calls.removes += 1 } } } } }
+    const ctx = vm.createContext({ unsafeWindow: page, setTimeout, clearTimeout, DOMException,
+        LOCAL_SYNC_UPLOAD_TIMEOUT: 1000, localSyncWebLibraries: new WeakMap() })
+    vm.runInContext(getDeclaration('get115WebUploadContext') + getDeclaration('upload115WebFile') +
+        '\nglobalThis.upload = upload115WebFile;', ctx)
+    return { ctx, page, calls, completeInitialization: () => callback(instance) }
+}
+
+test('web uploader receives the selected File bytes, correct target and progress without a file picker', async () => {
+    const h = webUploadHarness()
+    const file = new File(['selected file content'], 'DSE-565.srt')
+    const progress = []
+    const payload = await h.ctx.upload(file, '70', value => progress.push(value))
+    assert.equal(h.calls.files[0], file)
+    assert.equal(await h.calls.files[0].text(), 'selected file content')
+    assert.equal(h.calls.params.target, 'U_1_70')
+    assert.equal(h.calls.params.filesize, String(file.size))
+    assert.equal(h.calls.params.userid, '1001')
+    assert.equal(payload.data.file_id, 'uploaded')
+    assert.equal(progress[0].total, file.size)
+    assert.equal(h.calls.starts, 1)
+    assert.equal(h.calls.stops, 1)
+    assert.equal(h.calls.destroys, 1)
+    assert.equal(h.calls.removes, 1)
+})
+
+test('web uploader rejects errors and releases its own upload instance', async () => {
+    const h = webUploadHarness({ error: true })
+    await assert.rejects(h.ctx.upload(new File(['data'], 'DSE-565.srt'), '70'), /upload rejected/)
+    assert.equal(h.calls.stops, 1)
+    assert.equal(h.calls.destroys, 1)
+})
+
+test('stopping before async uploader initialization prevents a late upload and frees the uploader', async () => {
+    const h = webUploadHarness({ defer: true })
+    const controller = new AbortController()
+    const result = h.ctx.upload(new File(['data'], 'DSE-565.srt'), '70', null, controller.signal)
+    await new Promise(resolve => setImmediate(resolve))
+    controller.abort()
+    await assert.rejects(result, { name: 'AbortError' })
+    h.completeInitialization()
+    assert.equal(h.calls.files.length, 0)
+    assert.equal(h.calls.starts, 0)
+    assert.equal(h.calls.destroys, 1)
+})
+
+test('web upload timeout rejects the task and prevents delayed component startup', async () => {
+    const h = webUploadHarness({ defer: true })
+    h.ctx.LOCAL_SYNC_UPLOAD_TIMEOUT = 5
+    await assert.rejects(h.ctx.upload(new File(['data'], 'DSE-565.srt'), '70'), /上传超时/)
+    h.completeInitialization()
+    assert.equal(h.calls.starts, 0)
+    assert.equal(h.calls.destroys, 1)
+})
+
+test('web library loads once for concurrent files and a stopped caller does not cancel another caller', async () => {
+    const scripts = []
+    const page = { oofUtil: {}, jQuery: {}, frames: [], document: {
+        createElement() { return { remove() {} } }, documentElement: { appendChild(script) { scripts.push(script) } }
+    } }
+    const ctx = vm.createContext({ unsafeWindow: page, setTimeout, clearTimeout, DOMException, localSyncWebLibraries: new WeakMap() })
+    vm.runInContext(getDeclaration('get115WebUploadContext') + '\nglobalThis.load = get115WebUploadContext;', ctx)
+    const controller = new AbortController()
+    const stopped = ctx.load(controller.signal)
+    const running = ctx.load()
+    assert.equal(scripts.length, 1)
+    controller.abort()
+    await assert.rejects(stopped, { name: 'AbortError' })
+    class Factory { getPlupload() {} }
+    page.oofUtil.ossUpload = Factory
+    scripts[0].onload()
+    assert.equal((await running).factory, Factory)
+})
+
+test('actual sync workers run at most two uploads and continue after one file fails', async () => {
+    api.folderChildren.clear()
+    api.folderChildren.set('70', [])
+    api.setRemoteSearchItems([])
+    const matches = Array.from({ length: 7 }, (_, index) => ({
+        record: { code: 'TEST-' + index, name: 'TEST-' + index + '.mp4', kind: 'video', size: 100 },
+        repairFolderCid: '70', status: 'pending', exists: false
+    }))
+    let active = 0
+    let maximum = 0
+    const result = await api.runSyncItems(matches, '70', async item => {
+        maximum = Math.max(maximum, ++active)
+        try {
+            await new Promise(resolve => setTimeout(resolve, 5))
+            if (item === matches[1]) throw new Error('one file failed')
+        } finally { active -= 1 }
+    })
+    assert.equal(maximum, 2)
+    assert.equal(result.uploads.length, 7)
+    assert.equal(matches[1].status, 'failed')
+    assert.equal(matches.filter(item => item.status === 'synced').length, 6)
+})
+
+test('115 child and bridge pages return before initializing either module', () => {
+    const videoStart = source.indexOf('(function () {') + '(function () {'.length
+    const videoEnd = source.indexOf('    const VIDEO_SCRIPT_VERSION', videoStart)
+    const subtitleStart = source.indexOf('(function() {') + '(function() {'.length
+    const subtitleEnd = source.indexOf('    // ==================== 全局配置常量', subtitleStart)
+    const runGuard = (prefix, hostname, child = false) => {
+        const window = {}; window.top = child ? {} : window
+        return vm.runInNewContext('(function(){' + prefix + '\nreturn true})()', { location: { hostname }, window })
+    }
+    for (const hostname of ['q.115.com', 'webapi.115.com']) {
+        assert.equal(runGuard(source.slice(videoStart, videoEnd), hostname), undefined)
+        assert.equal(runGuard(source.slice(subtitleStart, subtitleEnd), hostname), undefined)
+    }
+    assert.equal(runGuard(source.slice(videoStart, videoEnd), '115.com', true), undefined)
+    assert.equal(runGuard(source.slice(videoStart, videoEnd), '115.com'), true)
+    assert.equal(runGuard(source.slice(subtitleStart, subtitleEnd), '115.com'), undefined)
+    assert.equal(runGuard(source.slice(subtitleStart, subtitleEnd), 'missav.ai'), true)
+})
+
+test('saved directory and scan reads are deferred until panel opening and only start once', async () => {
+    const start = source.indexOf('        state.loadSavedState = () => {')
+    const end = source.indexOf('\n        renderDirectories()\n        updateButtons()\n        return card', start)
+    assert.ok(start >= 0 && end > start)
+    const calls = []
+    const state = { directories: [], renderCurrent() {}, setStatusCurrent() {} }
+    const ctx = vm.createContext({ state, renderDirectories() {}, updateButtons() {},
+        loadLocalSyncDirectoryHandles: async () => { calls.push('handles'); return [{ name: 'local' }] },
+        loadLocalSyncTask: async () => { calls.push('task'); return { items: [{}] } },
+        loadLocalSyncScan: async () => { calls.push('scan'); return null },
+        refreshSyncTask: async (resume, saved) => { assert.equal(resume, true); assert.equal(saved[0][0].name, 'local'); calls.push('restore') }
+    })
+    vm.runInContext(source.slice(start, end), ctx)
+    assert.equal(calls.length, 0)
+    await state.loadSavedState()
+    await state.loadSavedState()
+    assert.deepEqual(calls, ['handles', 'task', 'scan', 'restore'])
+})
+
+test('top-level initialization preserves child-frame rename detection with only one polling timer', async () => {
+    let frameLoaded
+    let intervals = 0
+    const renamed = []
+    const child = { frames: [], fetch: async () => ({ ok: true }) }
+    const page = { frames: [child], fetch: async () => ({ ok: true }), addEventListener() {},
+        document: { addEventListener(event, callback) { assert.equal(event, 'load'); frameLoaded = callback } } }
+    const ctx = vm.createContext({ unsafeWindow: page, is115UserPage: () => true,
+        URLSearchParams, LOCAL_SYNC_VIDEO_EXTENSIONS: /\.mp4$/i, LOCAL_SYNC_PARENT_RENAME_POLL_INTERVAL: 3000,
+        localSyncParentRenamePollTimer: null, poll115CurrentFolderVideoRenames() {},
+        schedule115ParentFolderRename: item => renamed.push(item),
+        setInterval() { intervals += 1; return 1 }, console
+    })
+    vm.runInContext(['is115BatchRenameUrl', 'parse115BatchRenameBody', 'install115ParentRenameSync'].map(getDeclaration).join('\n') +
+        '\ninstall115ParentRenameSync();', ctx)
+    await child.fetch('https://webapi.115.com/files/batch_rename', { body: 'files_new_name[123]=222.mp4' })
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(renamed[0].fileId, '123')
+    assert.equal(renamed[0].name, '222.mp4')
+    const lateChild = { frames: [], fetch: async () => ({ ok: true }) }
+    frameLoaded({ target: { tagName: 'IFRAME', contentWindow: lateChild } })
+    await lateChild.fetch('https://webapi.115.com/files/batch_rename', { body: 'files_new_name[456]=333.mp4' })
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(renamed[1].name, '333.mp4')
+    assert.equal(intervals, 1)
+})
+
+test('current cloud folder can be resolved from the accessible file-list frame', () => {
+    const denied = { get location() { throw new Error('cross origin') } }
+    const ctx = vm.createContext({ location: { href: 'https://115.com/?cid=0' },
+        unsafeWindow: { frames: [denied, { location: { href: 'https://115.com/?ct=file&cid=567' } }] } })
+    vm.runInContext(getDeclaration('get115CurrentFolderCid') + '\nglobalThis.cid = get115CurrentFolderCid();', ctx)
+    assert.equal(ctx.cid, '567')
+})
+
 const localVideos = [
     { kind: 'video', name: '030413-279 義母の筆下ろし教育 1.wmv' },
     { kind: 'video', name: '030413-279 義母の筆下ろし教育 2.wmv' },
@@ -592,6 +788,26 @@ function videoUploadHarness({ sizes = [1024], failRename = false, originalSize =
         run: () => ctx.upload(result, '70', null, null, null, { signal: controller.signal }) }
 }
 
+test('web video flow still verifies real cloud bytes, retries zero once and restores the final name', async () => {
+    const h = videoUploadHarness({ sizes: [0, 1024], originalSize: null })
+    h.ctx.get115WebUploadContext = async () => ({})
+    h.ctx.upload115WebFile = h.ctx.init115LocalSyncUpload
+    const remote = await h.ctx.upload(h.result, '70', null, null, null, { uploadMode: 'web' })
+    assert.equal(h.actions.filter(action => action.type === 'upload').length, 2)
+    assert.equal(remote.name, 'DSE-565.mp4')
+    assert.equal(remote.sizeBytes, 1024)
+    assert.equal(Array.from(h.rows.values()).some(row => row.sizeBytes === 0), false)
+})
+
+test('web success callbacks alone cannot mark persistently empty cloud videos as synced', async () => {
+    const h = videoUploadHarness({ sizes: [0], originalSize: null })
+    h.ctx.get115WebUploadContext = async () => ({})
+    h.ctx.upload115WebFile = h.ctx.init115LocalSyncUpload
+    await assert.rejects(h.ctx.upload(h.result, '70', null, null, null, { uploadMode: 'web' }), /0字节/)
+    assert.equal(h.actions.filter(action => action.type === 'upload').length, 2)
+    assert.equal(h.actions.some(action => action.type === 'rename'), false)
+})
+
 test('repairs an empty video only after a full-size temporary video is verified', async () => {
     const h = videoUploadHarness()
     const result = await h.run()
@@ -844,15 +1060,15 @@ test('native page updates do not schedule sidebar reconstruction while script co
     assert.equal(schedules, 2)
 })
 
-test('refresh restores native tasks and saved scan metadata without cloud queries, file reads or upload dialogs', async () => {
-    const start = source.indexOf('        const refreshSyncTask = async autoResume => {')
+test('refresh restores all upload modes without cloud queries, file reads or upload dialogs', async () => {
+    const start = source.indexOf('        const refreshSyncTask = async (autoResume, savedState) => {')
     const end = source.indexOf('        state.refreshSyncTask = refreshSyncTask', start)
     assert.ok(start >= 0 && end > start)
-    for (const hasTask of [true, false]) {
+    for (const [mode, hasTask] of ['web', 'script'].flatMap(mode => [[mode, true], [mode, false]])) {
         const item = { record: { name: 'DSE-565.mp4', kind: 'video', size: 1024 }, status: 'syncing' }
         const task = hasTask ? { items: [item], status: 'running', targetCid: '70' } : null
         let expensive = 0
-        const state = { directories: [{}], uploadMode: 'native', matches: [], renderCurrent() {}, setStatusCurrent(text) { state.message = text } }
+        const state = { directories: [{}], uploadMode: mode, matches: [], renderCurrent() {}, setStatusCurrent(text) { state.message = text } }
         const expensiveCall = () => { expensive += 1; throw new Error('Startup must defer expensive work') }
         const ctx = vm.createContext({
             state, targetInput: { value: '' },
