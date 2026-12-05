@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         视频字幕一体助手
 // @namespace    local.missav.video-subtitle-assistant
-// @version      2026.12.05.1
+// @version      2026.12.05.2
 // @description  MissAV 视频最高分辨率下载、断点续传、115网盘番号查找、本地媒体字幕同步、磁力搜索与字幕搜索、预览、加载、倍速助手
 // @author       local merge
 // @license      MIT
@@ -3677,6 +3677,8 @@
             } : null,
             folderCid: String(item && item.folderCid || ''),
             uploadName: String(item && item.uploadName || ''),
+            nativeEmptyFile: item && item.nativeEmptyFile || null,
+            repairFolderCid: String(item && item.repairFolderCid || ''),
             error: String(item && item.error || '')
         }
     }
@@ -3708,6 +3710,8 @@
                 remote: saved && saved.remote || null,
                 folderCid: String(saved && saved.folderCid || ''),
                 uploadName: String(saved && saved.uploadName || ''),
+                nativeEmptyFile: saved && saved.nativeEmptyFile || null,
+                repairFolderCid: String(saved && saved.repairFolderCid || ''),
                 error: String(saved && saved.error || '')
             }
         })
@@ -3937,8 +3941,184 @@
             aid: '1', cid: String(parentCid || '0'), o: 'file_name', asc: '1', offset: '0', show_dir: '1',
             limit: '1150', format: 'json', natsort: '1', fc_mix: '0'
         })
-        const payload = await request115JsonWithPageFallback('GET', 'https://webapi.115.com/files?' + params.toString())
-        return get115ListFromPayload(payload).map(normalize115File)
+        const items = []
+        const seenPages = new Set()
+        let offset = 0
+        while (true) {
+            params.set('offset', String(offset))
+            const payload = await request115JsonWithPageFallback('GET', 'https://webapi.115.com/files?' + params.toString())
+            const page = get115ListFromPayload(payload)
+            if (page.length) {
+                const pageKey = JSON.stringify([page[0], page[page.length - 1]])
+                if (seenPages.has(pageKey)) throw new Error('115目录分页重复，请稍后重新检查，当前结果可能不完整')
+                seenPages.add(pageKey)
+            }
+            items.push(...page.map(normalize115File))
+            offset += page.length
+            const total = Number(payload.count ?? payload.data?.count)
+            if (!page.length || Number.isFinite(total) && offset >= total || !Number.isFinite(total) && page.length < 1150) break
+        }
+        return items
+    }
+
+    async function scan115ZeroByteVideos(parentCid, onProgress, signal) {
+        const queue = [{ cid: String(parentCid), path: '' }]
+        const visited = new Set()
+        const found = []
+        for (let index = 0; index < queue.length; index += 1) {
+            if (signal?.aborted) throw new DOMException('检查已停止', 'AbortError')
+            const folder = queue[index]
+            if (visited.has(folder.cid)) continue
+            visited.add(folder.cid)
+            const items = await request115FolderChildren(folder.cid)
+            if (signal?.aborted) throw new DOMException('检查已停止', 'AbortError')
+            for (const item of items) {
+                if (item.isFolder && item.folderCid) queue.push({ cid: item.folderCid, path: folder.path + '/' + item.name })
+                else if (item.isVideo && is115ZeroByteVideo({ kind: 'video' }, item)) {
+                    found.push({ ...item, parentCid: folder.cid, path: folder.path || '/' })
+                }
+            }
+            if (typeof onProgress === 'function') onProgress(found.slice(), visited.size, queue.length)
+        }
+        return found
+    }
+
+    async function recycle115ZeroByteVideo(item) {
+        if (!item?.fileId || !/^\d+$/.test(String(item.parentCid))) throw new Error('缺少115文件ID或所在目录，无法处理')
+        const current = (await request115FolderChildren(item.parentCid)).find(file => String(file.fileId) === String(item.fileId))
+        if (!current) return
+        if (!current.isVideo || !is115ZeroByteVideo({ kind: 'video' }, current)) throw new Error('该文件已变为非空或类型已变化，请重新检查')
+        if (!current.sizeBytesExact) throw new Error('115尚未返回精确的0字节大小，请稍后重新检查')
+        await delete115LocalSyncFile(current, item.parentCid)
+    }
+
+    function create115ZeroByteSection(state, repair) {
+        const section = document.createElement('details')
+        const title = document.createElement('summary')
+        title.textContent = '网盘0KB视频检查'
+        const scope = document.createElement('input')
+        scope.className = 'missav-115-local-input'
+        scope.placeholder = '目录CID，留空检查当前目录及子目录'
+        const scan = document.createElement('button')
+        scan.textContent = '检查0KB视频'
+        const stop = document.createElement('button')
+        stop.textContent = '停止检查'; stop.disabled = true
+        const recycle = document.createElement('button')
+        recycle.textContent = '选中项移入回收站'
+        const message = document.createElement('div')
+        const list = document.createElement('div')
+        let rows = []
+        let limit = 10
+        let controller = null
+        const selected = new Set()
+        const key = item => item.parentCid + ':' + item.fileId
+        const render = () => {
+            list.replaceChildren()
+            for (const item of rows.slice(0, limit)) {
+                const row = document.createElement('div')
+                row.className = 'missav-115-local-row'
+                const check = document.createElement('input')
+                check.type = 'checkbox'; check.checked = selected.has(key(item))
+                check.addEventListener('change', () => check.checked ? selected.add(key(item)) : selected.delete(key(item)))
+                const name = document.createElement('span')
+                name.textContent = item.name + ' · 0 B'
+                name.title = item.path + '/' + item.name
+                name.style.cssText = 'flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap'
+                const folder = document.createElement('button')
+                folder.textContent = '文件夹'
+                folder.addEventListener('click', () => window.open('https://115.com/?cid=' + encodeURIComponent(item.parentCid) + '&offset=0&tab=&mode=wangpan', '_blank'))
+                const upload = document.createElement('button')
+                upload.textContent = '补传'
+                upload.disabled = state.syncing
+                upload.addEventListener('click', () => { if (!state.syncing) repair(item) })
+                row.append(check, name, folder, upload)
+                list.appendChild(row)
+            }
+            if (rows.length > limit) {
+                const more = document.createElement('button')
+                more.textContent = '加载更多（' + (rows.length - limit) + '）'
+                more.addEventListener('click', () => { limit += 10; render() })
+                list.appendChild(more)
+            }
+        }
+        scan.addEventListener('click', async () => {
+            if (state.syncing) { message.textContent = '请先完成或停止同步，再检查网盘空文件'; return }
+            const cid = scope.value.trim() || get115CurrentFolderCid()
+            if (!/^\d+$/.test(String(cid))) { message.textContent = '请填写有效目录CID，或先打开需要检查的网盘目录'; return }
+            controller = new AbortController()
+            scan.disabled = true; stop.disabled = false; recycle.disabled = true
+            rows = []; selected.clear(); limit = 10; render()
+            try {
+                rows = await scan115ZeroByteVideos(cid, (found, done, total) => {
+                    rows = found; render()
+                    message.textContent = '已检查 ' + done + '/' + total + ' 个目录，找到 ' + rows.length + ' 个0KB视频'
+                }, controller.signal)
+                message.textContent = '检查完成：' + rows.length + ' 个0KB视频。补传需要本地源文件；可勾选空文件移入回收站。'
+            } catch (error) { message.textContent = error.message + '；已列出的结果保留，可重新检查' }
+            finally { controller = null; scan.disabled = false; stop.disabled = true; recycle.disabled = false; render() }
+        })
+        stop.addEventListener('click', () => controller?.abort())
+        recycle.addEventListener('click', async () => {
+            if (state.syncing || controller) { message.textContent = '请先完成或停止同步和检查，再处理空文件'; return }
+            const items = rows.filter(item => selected.has(key(item)))
+            if (!items.length) { message.textContent = '请先勾选需要处理的0KB视频'; return }
+            if (!window.confirm('将选中的 ' + items.length + ' 个0KB视频移入115回收站？\n' + items.slice(0, 8).map(item => item.name).join('\n'))) return
+            recycle.disabled = true; scan.disabled = true
+            let completed = 0
+            const failures = []
+            try {
+                for (const item of items) {
+                    try {
+                        await recycle115ZeroByteVideo(item)
+                        completed += 1; selected.delete(key(item))
+                        rows = rows.filter(row => key(row) !== key(item))
+                    } catch (error) { failures.push(item.name + '：' + error.message) }
+                    render()
+                }
+                message.textContent = '已处理 ' + completed + ' 个空文件' + (failures.length ? '；' + failures.join('；') : '')
+                state.remoteChanged = true
+                notifyLocalSyncChanged()
+            } finally { recycle.disabled = false; scan.disabled = false }
+        })
+        section.append(title, scope, scan, stop, recycle, message, list)
+        return section
+    }
+
+    function get115NativeUploadEntry() {
+        const page = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window
+        const candidates = [page]
+        try { if (page.top !== page) candidates.push(page.top) } catch (error) {}
+        for (const candidate of candidates) {
+            try {
+                if (typeof candidate.Core?.Upload?.Open === 'function') return candidate.Core.Upload
+            } catch (error) {}
+        }
+        throw new Error('当前页面没有115原生上传入口，请打开115网盘文件列表后重试')
+    }
+
+    async function upload115NativeVideo(result, folderCid, file, onCheck, signal, onCheckpoint) {
+        const uploader = get115NativeUploadEntry()
+        if (signal?.aborted) throw new DOMException('同步已停止', 'AbortError')
+        const original = await find115FileInFolder(folderCid, result.record.name)
+        if (original && !is115ZeroByteVideo(result.record, original)) return original
+        if (original) {
+            // 保留原空文件，释放原名供客户端选择的本地视频使用。
+            const backupName = original.name.replace(/(\.[^.]+)$/, '.empty-' + original.fileId + '$1')
+            result.nativeEmptyFile = { ...original, parentCid: String(folderCid), name: backupName }
+            if (typeof onCheckpoint === 'function') await onCheckpoint()
+            if (signal?.aborted) throw new DOMException('同步已停止', 'AbortError')
+            await rename115LocalSyncFile(original, backupName)
+        }
+        if (signal?.aborted) throw new DOMException('同步已停止', 'AbortError')
+        uploader.Open(String(folderCid), false, '')
+        if (typeof onCheck === 'function') onCheck(0, new Error('115原生上传已打开，请选择 ' + result.record.name + '；在115上传任务中管理暂停或取消'))
+        const remote = await waitFor115FileInFolder(folderCid, result.record.name, onCheck, { signal, expectedSize: file.size })
+        if (result.nativeEmptyFile) {
+            if (signal?.aborted) throw new DOMException('同步已停止', 'AbortError')
+            await recycle115ZeroByteVideo(result.nativeEmptyFile)
+            result.nativeEmptyFile = null
+        }
+        return remote
     }
 
     async function find115FolderByName(parentCid, folderName) {
@@ -4211,7 +4391,10 @@
         const record = result.record
         const file = options?.file || (record.fileHandle?.getFile ? await record.fileHandle.getFile() : record.file)
         if (!file || !file.size) throw new Error('无法读取本地文件：' + record.name)
-        if (record.kind === 'video') return upload115LocalVideo(result, folderCid, file, onProgress, onCheck, signal, options?.onCheckpoint)
+        if (record.kind === 'video') {
+            if (options?.uploadMode === 'native') return upload115NativeVideo(result, folderCid, file, onCheck, signal, options.onCheckpoint)
+            return upload115LocalVideo(result, folderCid, file, onProgress, onCheck, signal, options?.onCheckpoint)
+        }
         const shouldReplace = Boolean(replaceRemote && record.kind === 'subtitle')
         const tempName = shouldReplace ? getLocalSyncUploadName(result) : record.name
         if (shouldReplace) result.uploadName = tempName
@@ -4539,6 +4722,7 @@
         state.syncLeaseLost = Boolean(state.syncLeaseLost)
         state.syncLeasePagehideBound = Boolean(state.syncLeasePagehideBound)
         state.parentRenameSync = Boolean(state.parentRenameSync)
+        state.uploadMode = state.uploadMode || readLocalSyncSetting('missav_115_video_upload_mode', 'native')
         state.excluded = state.excluded || loadLocalSyncExclusions()
         state.showExcluded = false
         localSyncState = state
@@ -4723,6 +4907,22 @@
         targetInput.title = '优先使用已有视频的上级目录；留空时自动查找顶级“云下载”，仅在其中创建影片子目录；其他已有目录直接上传；禁止根目录CID 0'
         targetRow.append(targetLabel, targetInput)
         controls.appendChild(targetRow)
+        const uploadRow = document.createElement('label')
+        uploadRow.className = 'missav-115-local-row'
+        uploadRow.textContent = '视频上传方式 '
+        const uploadMode = document.createElement('select')
+        for (const [value, text] of [['native', '115原生上传（需选择文件）'], ['script', '脚本上传（最多4个）']]) {
+            const option = document.createElement('option')
+            option.value = value; option.textContent = text
+            uploadMode.appendChild(option)
+        }
+        uploadMode.value = state.uploadMode
+        uploadMode.addEventListener('change', () => {
+            state.uploadMode = uploadMode.value
+            writeLocalSyncSetting('missav_115_video_upload_mode', state.uploadMode)
+        })
+        uploadRow.appendChild(uploadMode)
+        controls.appendChild(uploadRow)
         const syncRow = document.createElement('div')
         syncRow.className = 'missav-115-local-row'
         const syncSelected = document.createElement('button')
@@ -4755,6 +4955,12 @@
         stopAllButton.disabled = true
         syncRow.append(syncSelected, syncAll, refreshTaskButton, stopAllButton, forceLeaseButton)
         controls.appendChild(syncRow)
+        controls.appendChild(create115ZeroByteSection(state, remote => {
+            const local = state.matches.find(item => item.record.kind === 'video' && get115FileNameKey(item.record.name) === get115FileNameKey(remote.name))
+            if (!local) { state.setStatusCurrent('请先添加含有 ' + remote.name + ' 的本地目录并手动扫描，再补传', 'warn'); return }
+            local.exists = false; local.status = 'replace'; local.remote = remote; local.repairFolderCid = remote.parentCid
+            syncItems([local])
+        }))
 
         const filterRow = document.createElement('div')
         filterRow.className = 'missav-115-local-filter'
@@ -5244,9 +5450,12 @@
                 }, LOCAL_SYNC_LEASE_RENEW_INTERVAL)
             }
             state.syncing = true
+            uploadMode.disabled = true
+            const batchUploadMode = state.uploadMode
+            const concurrency = batchUploadMode === 'native' ? 1 : LOCAL_SYNC_CONCURRENCY
             state.stopAllSyncRequested = false
             updateButtons()
-            state.setStatusCurrent('正在并发同步 ' + requestedItems.length + ' 个文件（最多 ' + LOCAL_SYNC_CONCURRENCY + ' 个同时上传）', 'warn')
+            state.setStatusCurrent(batchUploadMode === 'native' ? '115原生上传将逐个打开文件选择窗口，上传后自动核验；停止按钮可停止脚本核验，客户端任务请在115上传列表管理' : '正在并发同步 ' + requestedItems.length + ' 个文件（最多 ' + concurrency + ' 个同时上传）', 'warn')
             try {
                 await enqueueLocalSyncSnapshot(state, 'running')
                 const processSyncItem = async item => {
@@ -5276,18 +5485,27 @@
                             .map(match => match.record)
                         const freshRemote = find115LocalSyncScopedRemoteByRecord(freshItems, item.record, groupRecords, item.record.code)
                         const wantsReplacement = item.replaceExisting && item.record.kind === 'subtitle' && item.record.preferSubtitle
-                        if (freshRemote && !wantsReplacement && !is115ZeroByteVideo(item.record, freshRemote)) {
-                            applyLocalSyncRemoteToSameName(state, item, freshRemote, 'exists')
+                        if (!item.repairFolderCid && freshRemote && !wantsReplacement && !is115ZeroByteVideo(item.record, freshRemote)) {
+                            if (item.nativeEmptyFile) {
+                                const confirmed = await waitFor115FileInFolder(item.nativeEmptyFile.parentCid, item.record.name, null, {
+                                    signal: controller.signal, expectedSize: item.record.size
+                                })
+                                await recycle115ZeroByteVideo(item.nativeEmptyFile)
+                                item.nativeEmptyFile = null
+                                applyLocalSyncRemoteToSameName(state, item, confirmed, 'synced')
+                            } else {
+                                applyLocalSyncRemoteToSameName(state, item, freshRemote, 'exists')
+                            }
                             await enqueueLocalSyncSnapshot(state, 'running')
                             state.renderCurrent()
                             return
                         }
                         let folderPromise = state.folderPromises.get(item.record.code)
-                        if (!folderPromise) {
+                        if (!folderPromise && !item.repairFolderCid) {
                             folderPromise = resolve115LocalSyncFolder(item.record.code, groupRecords, freshItems, targetCid)
                             state.folderPromises.set(item.record.code, folderPromise)
                         }
-                        const folderCid = await folderPromise
+                        const folderCid = item.repairFolderCid || await folderPromise
                         if (controller.signal.aborted) throw new DOMException('同步已停止', 'AbortError')
                         item.folderCid = folderCid
                         const remoteInFolder = await find115FileInFolder(folderCid, item.record.name)
@@ -5309,7 +5527,7 @@
                             if (event && event.total) state.setStatusCurrent('正在上传 ' + item.record.name + '：' + Math.round(event.loaded / event.total * 100) + '%', 'warn')
                         }, replaceRemote, (attempt, error) => {
                             state.setStatusCurrent('持续检测 ' + item.record.name + ' 是否已完成（第 ' + attempt + ' 次）' + (error ? '，' + error.message : ''), 'warn')
-                        }, { signal: controller.signal, file: file, onCheckpoint: () => enqueueLocalSyncSnapshot(state, 'running') })
+                        }, { signal: controller.signal, file: file, uploadMode: batchUploadMode, onCheckpoint: () => enqueueLocalSyncSnapshot(state, 'running') })
                         applyLocalSyncRemoteToSameName(state, item, item.remote, 'synced')
                     } catch (error) {
                         const stopped = item.syncStopRequested || controller.signal.aborted || error && error.name === 'AbortError'
@@ -5330,7 +5548,7 @@
                         await processSyncItem(item)
                     }
                 }
-                await Promise.all(Array.from({ length: Math.min(LOCAL_SYNC_CONCURRENCY, requestedItems.length) }, () => syncWorker()))
+                await Promise.all(Array.from({ length: Math.min(concurrency, requestedItems.length) }, () => syncWorker()))
                 const taskKeys = new Set((state.syncTask && state.syncTask.items || []).map(item => item && item.key).filter(Boolean))
                 const taskItems = state.matches.filter(item => taskKeys.has(getLocalSyncRecordKey(item.record)))
                 const failed = taskItems.filter(item => item.status === 'failed' || item.status === 'check-error').length
@@ -5350,6 +5568,7 @@
                 state.setStatusCurrent('同步已暂停：' + message + '；可点击“刷新同步状态”继续', 'error')
             } finally {
                 state.syncing = false
+                uploadMode.disabled = false
                 state.stopAllSyncRequested = false
                 state.syncingItems.clear()
                 state.folderPromises.clear()

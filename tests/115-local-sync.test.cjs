@@ -124,6 +124,7 @@ vm.runInContext(`
             }
         }
         const targetInput = { value: targetCid }
+        const uploadMode = { disabled: false }
         const forceLeaseButton = { style: {} }
         const updateButtons = () => {}
         const isItemExcluded = item => Boolean(item.excluded)
@@ -583,7 +584,8 @@ function videoUploadHarness({ sizes = [1024], failRename = false, originalSize =
     })
     vm.runInContext([
         'is115ZeroByteVideo', 'find115LocalSyncRemoteByName', 'find115FileInFolder',
-        'waitFor115FileInFolder', 'getLocalSyncUploadName', 'upload115LocalVideo', 'uploadLocalSyncFile'
+        'waitFor115FileInFolder', 'getLocalSyncUploadName', 'upload115LocalVideo', 'uploadLocalSyncFile',
+        'get115NativeUploadEntry', 'upload115NativeVideo', 'recycle115ZeroByteVideo'
     ].map(getDeclaration).join('\n') + '\nglobalThis.upload = uploadLocalSyncFile; globalThis.wait = waitFor115FileInFolder;', ctx)
     const result = { record: { kind: 'video', code: 'DSE-565', name: file.name, file } }
     return { rows, actions, result, controller, ctx,
@@ -684,4 +686,87 @@ test('persists the temporary name before upload and resumes a complete temporary
     assert.equal((await resumed.run()).sizeBytes, 1024)
     assert.equal(resumed.actions.some(a => a.type === 'upload'), false)
     assert.equal(resumed.rows.get('saved').name, 'DSE-565.mp4')
+})
+
+test('native upload targets the resolved folder and verifies the actual file before recycling the empty backup', async () => {
+    const h = videoUploadHarness()
+    const opened = []
+    h.ctx.unsafeWindow = { Core: { Upload: { Open(cid) {
+        opened.push(cid)
+        assert.match(h.rows.get('old').name, /\.empty-old\.mp4$/)
+        h.rows.set('native', api.normalize115File({ fid: 'native', cid, n: 'DSE-565.mp4', s: 1024 }))
+    } } } }
+    const checkpoints = []
+    const remote = await h.ctx.upload(h.result, '70', null, null, null, {
+        uploadMode: 'native', signal: h.controller.signal,
+        onCheckpoint: async () => checkpoints.push(h.result.nativeEmptyFile.fileId)
+    })
+    assert.deepEqual(opened, ['70'])
+    assert.deepEqual(checkpoints, ['old'])
+    assert.equal(remote.sizeBytes, 1024)
+    assert.equal(h.actions.some(action => action.type === 'upload'), false)
+    assert.equal(h.rows.has('old'), false)
+    assert.equal(h.result.nativeEmptyFile, null)
+})
+
+test('an unavailable native upload entry fails before renaming the empty video', async () => {
+    const h = videoUploadHarness()
+    h.ctx.unsafeWindow = {}
+    await assert.rejects(h.ctx.upload(h.result, '70', null, null, null, { uploadMode: 'native' }), /原生上传入口/)
+    assert.equal(h.rows.get('old').name, 'DSE-565.mp4')
+    assert.equal(h.actions.length, 0)
+})
+
+test('cloud-only zero-byte scan traverses subfolders and recycling rechecks the current size', async () => {
+    const folders = new Map([
+        ['0', [api.normalize115File({ cid: '70', n: 'folder', pid: '0' })]],
+        ['70', [
+            api.normalize115File({ fid: '1', cid: '70', n: 'DSE-565.mp4', s: 0 }),
+            api.normalize115File({ fid: '2', cid: '70', n: 'DSE-566.wmv', s: 2048 }),
+            api.normalize115File({ fid: '3', cid: '70', n: 'DSE-567.mp4' }),
+            api.normalize115File({ fid: '4', cid: '70', n: 'empty.srt', s: 0 })
+        ]]
+    ])
+    const recycled = []
+    const ctx = vm.createContext({
+        DOMException,
+        request115FolderChildren: async cid => folders.get(cid) || [],
+        delete115LocalSyncFile: async item => recycled.push(item.fileId)
+    })
+    vm.runInContext(['is115ZeroByteVideo', 'scan115ZeroByteVideos', 'recycle115ZeroByteVideo'].map(getDeclaration).join('\n') + '\nglobalThis.scan = scan115ZeroByteVideos; globalThis.recycle = recycle115ZeroByteVideo;', ctx)
+    const found = await ctx.scan('0')
+    assert.equal(found.length, 1)
+    assert.equal(found[0].name, 'DSE-565.mp4')
+    assert.equal(found[0].parentCid, '70')
+    const remote = folders.get('70')[0]
+    remote.sizeBytes = 1024
+    await assert.rejects(ctx.recycle(found[0]), /已变为非空/)
+    assert.equal(recycled.length, 0)
+    remote.sizeBytes = 0
+    await ctx.recycle(found[0])
+    assert.deepEqual(recycled, ['1'])
+    const controller = new AbortController()
+    controller.abort()
+    await assert.rejects(ctx.scan('0', null, controller.signal), error => error.name === 'AbortError')
+})
+
+test('directory reads page through all entries so empty videos beyond the first page are included', async () => {
+    const offsets = []
+    const ctx = vm.createContext({
+        URLSearchParams,
+        normalize115File: api.normalize115File,
+        get115ListFromPayload: payload => payload.data,
+        request115JsonWithPageFallback: async (method, url) => {
+            const offset = Number(new URL(url).searchParams.get('offset'))
+            offsets.push(offset)
+            return { count: 1151, data: offset === 0
+                ? Array.from({ length: 1150 }, (_, i) => ({ fid: String(i), n: i + '.txt', s: 12 }))
+                : [{ fid: 'last', n: 'DSE-565.mp4', s: 0 }] }
+        }
+    })
+    vm.runInContext(getDeclaration('request115FolderChildren') + '\nglobalThis.read = request115FolderChildren;', ctx)
+    const rows = await ctx.read('70')
+    assert.deepEqual(offsets, [0, 1150])
+    assert.equal(rows.length, 1151)
+    assert.equal(rows[1150].sizeBytes, 0)
 })
